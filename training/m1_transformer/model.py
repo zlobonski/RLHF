@@ -219,46 +219,66 @@ class MiniGPT(nn.Module):
     ) -> torch.Tensor:
         """Autoregressively generate next tokens given conditioning prefix.
 
-        Supports both ultra-fast cached rollout (O(T)) and standard context recomputation,
-        with optional early stopping on eos_token_id.
+        Supports both ultra-fast cached rollout (O(T)) and sliding-window recomputation
+        once the context window reaches block_size, restoring training mode cleanly.
         """
+        if idx.ndim != 2 or idx.size(1) == 0:
+            raise ValueError("generate() requires a non-empty 2D token tensor of shape (B, T >= 1).")
+
         idx = idx.to(self.device)
+        was_training = self.training
         self.eval()
 
-        kv_caches = [KVCache() for _ in range(self.config.n_layer)] if use_cache else None
-
-        # Prefill prompt tokens
-        if use_cache:
-            logits, _ = self(idx, kv_caches=kv_caches)
+        try:
+            block_size = self.config.block_size
             curr_idx = idx
-        else:
-            curr_idx = idx
+            active_cache = use_cache
+            kv_caches = [KVCache() for _ in range(self.config.n_layer)] if active_cache else None
+            prefill_logits: Optional[torch.Tensor] = None
 
-        for step in range(max_new_tokens):
-            if use_cache:
-                if step == 0:
-                    logits_step = logits[:, -1, :]
+            if active_cache:
+                prefill_idx = idx if idx.size(1) <= block_size else idx[:, -block_size:]
+                prefill_logits, _ = self(prefill_idx, kv_caches=kv_caches)
+
+            finished = torch.zeros((idx.size(0), 1), dtype=torch.bool, device=self.device)
+            idx_next: Optional[torch.Tensor] = None
+
+            for step in range(max_new_tokens):
+                if active_cache and kv_caches is not None:
+                    if step == 0 and prefill_logits is not None:
+                        logits_step = prefill_logits[:, -1, :]
+                    elif kv_caches[0].seq_len < block_size and idx_next is not None:
+                        logits_step, _ = self(idx_next, kv_caches=kv_caches)
+                        logits_step = logits_step[:, -1, :]
+                    else:
+                        # Learned absolute wpe positions are saturated at block_size; switch cleanly
+                        # to sliding-window recomputation rather than crashing on pos >= block_size.
+                        active_cache = False
+                        idx_cond = curr_idx[:, -block_size:]
+                        logits_step, _ = self(idx_cond)
+                        logits_step = logits_step[:, -1, :]
                 else:
-                    logits_step, _ = self(idx_next, kv_caches=kv_caches)
+                    idx_cond = curr_idx if curr_idx.size(1) <= block_size else curr_idx[:, -block_size:]
+                    logits_step, _ = self(idx_cond)
                     logits_step = logits_step[:, -1, :]
-            else:
-                idx_cond = curr_idx if curr_idx.size(1) <= self.config.block_size else curr_idx[:, -self.config.block_size :]
-                logits_step, _ = self(idx_cond)
-                logits_step = logits_step[:, -1, :]
 
-            if temperature <= 1e-5:
-                idx_next = torch.argmax(logits_step, dim=-1, keepdim=True)
-            else:
-                logits_step = logits_step / temperature
-                if top_k is not None and top_k > 0:
-                    v, _ = torch.topk(logits_step, min(top_k, logits_step.size(-1)))
-                    logits_step[logits_step < v[:, [-1]]] = -float("Inf")
-                probs = F.softmax(logits_step, dim=-1)
-                idx_next = torch.multinomial(probs, num_samples=1)
+                if temperature <= 1e-5:
+                    idx_next = torch.argmax(logits_step, dim=-1, keepdim=True)
+                else:
+                    logits_step = logits_step / temperature
+                    if top_k is not None and top_k > 0:
+                        v, _ = torch.topk(logits_step, min(top_k, logits_step.size(-1)))
+                        logits_step[logits_step < v[:, [-1]]] = -float("Inf")
+                    probs = F.softmax(logits_step, dim=-1)
+                    idx_next = torch.multinomial(probs, num_samples=1)
 
-            curr_idx = torch.cat((curr_idx, idx_next), dim=1)
+                curr_idx = torch.cat((curr_idx, idx_next), dim=1)
 
-            if eos_token_id is not None and (idx_next == eos_token_id).all():
-                break
+                if eos_token_id is not None:
+                    finished = finished | (idx_next == eos_token_id)
+                    if finished.all():
+                        break
 
-        return curr_idx
+            return curr_idx
+        finally:
+            self.train(was_training)

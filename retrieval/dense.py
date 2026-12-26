@@ -1,5 +1,6 @@
 import hashlib
 import math
+import threading
 from typing import Callable, Dict, List, Optional, Sequence, Union
 
 import numpy as np
@@ -66,18 +67,23 @@ class DenseEmbeddingIndex:
         self.documents: Dict[str, RetrievalDocument] = {}
         self.doc_ids: List[str] = []
         self.embedding_matrix: Optional[torch.Tensor] = None
+        self._lock = threading.RLock()
 
     def _to_unit_tensor(self, vector: Union[torch.Tensor, np.ndarray, Sequence[float]]) -> torch.Tensor:
-        """Convert input vector to a normalized 1D float32 PyTorch tensor."""
+        """Convert input vector to a normalized, strictly finite 1D float32 PyTorch tensor."""
         if isinstance(vector, torch.Tensor):
-            t = vector.detach().to(dtype=torch.float32, device="cpu").squeeze()
+            t = vector.detach().to(dtype=torch.float32, device="cpu")
         elif isinstance(vector, np.ndarray):
-            t = torch.from_numpy(vector.astype(np.float32)).squeeze()
+            t = torch.from_numpy(vector.astype(np.float32))
         else:
             t = torch.tensor(vector, dtype=torch.float32)
 
+        if t.ndim == 2 and 1 in t.shape:
+            t = t.reshape(-1)
         if t.ndim != 1 or t.shape[0] != self.dim:
             raise ValueError(f"Expected embedding vector of dimension ({self.dim},), got shape {tuple(t.shape)}")
+        if not torch.isfinite(t).all():
+            raise ValueError("Embedding vector contains NaN or Inf values.")
 
         norm = torch.norm(t, p=2)
         if norm > 1e-12:
@@ -89,22 +95,22 @@ class DenseEmbeddingIndex:
         document: RetrievalDocument,
         embedding: Optional[Union[torch.Tensor, np.ndarray, Sequence[float]]] = None,
     ) -> None:
-        """Add a document and its embedding vector to the index."""
-        if document.doc_id in self.documents:
-            self.remove_document(document.doc_id)
-
+        """Add a document and its validated embedding vector to the index."""
         if embedding is None:
             embedding = self.embedder(document.text)
+        vec = self._to_unit_tensor(embedding).unsqueeze(0)  # Validate BEFORE mutating existing state
 
-        vec = self._to_unit_tensor(embedding).unsqueeze(0)  # (1, dim)
+        with self._lock:
+            if document.doc_id in self.documents:
+                self.remove_document(document.doc_id)
 
-        self.documents[document.doc_id] = document
-        self.doc_ids.append(document.doc_id)
+            self.documents[document.doc_id] = document
+            self.doc_ids.append(document.doc_id)
 
-        if self.embedding_matrix is None:
-            self.embedding_matrix = vec
-        else:
-            self.embedding_matrix = torch.cat([self.embedding_matrix, vec], dim=0)
+            if self.embedding_matrix is None:
+                self.embedding_matrix = vec
+            else:
+                self.embedding_matrix = torch.cat([self.embedding_matrix, vec], dim=0)
 
     def add_documents(
         self,
@@ -112,26 +118,32 @@ class DenseEmbeddingIndex:
         embeddings: Optional[Sequence[Union[torch.Tensor, np.ndarray, Sequence[float]]]] = None,
     ) -> None:
         """Batch add documents to the dense index."""
-        for i, doc in enumerate(documents):
-            emb = embeddings[i] if embeddings is not None else None
-            self.add_document(doc, embedding=emb)
+        if embeddings is not None and len(embeddings) != len(documents):
+            raise ValueError(
+                f"Length mismatch between documents ({len(documents)}) and embeddings ({len(embeddings)})."
+            )
+        with self._lock:
+            for i, doc in enumerate(documents):
+                emb = embeddings[i] if embeddings is not None else None
+                self.add_document(doc, embedding=emb)
 
     def remove_document(self, doc_id: str) -> None:
         """Remove a document from the index by ID."""
-        if doc_id not in self.documents:
-            return
+        with self._lock:
+            if doc_id not in self.documents:
+                return
 
-        idx = self.doc_ids.index(doc_id)
-        self.doc_ids.pop(idx)
-        del self.documents[doc_id]
+            idx = self.doc_ids.index(doc_id)
+            self.doc_ids.pop(idx)
+            del self.documents[doc_id]
 
-        if self.embedding_matrix is not None:
-            if len(self.doc_ids) == 0:
-                self.embedding_matrix = None
-            else:
-                self.embedding_matrix = torch.cat(
-                    [self.embedding_matrix[:idx], self.embedding_matrix[idx + 1 :]], dim=0
-                )
+            if self.embedding_matrix is not None:
+                if len(self.doc_ids) == 0:
+                    self.embedding_matrix = None
+                else:
+                    self.embedding_matrix = torch.cat(
+                        [self.embedding_matrix[:idx], self.embedding_matrix[idx + 1 :]], dim=0
+                    )
 
     def search(
         self,
@@ -139,7 +151,9 @@ class DenseEmbeddingIndex:
         top_k: int = 10,
     ) -> List[SearchResult]:
         """Perform dense cosine similarity search."""
-        if len(self.doc_ids) == 0 or self.embedding_matrix is None:
+        if top_k < 0:
+            raise ValueError(f"top_k must be non-negative, got {top_k}")
+        if top_k == 0:
             return []
 
         if isinstance(query, str):
@@ -147,35 +161,41 @@ class DenseEmbeddingIndex:
         else:
             q_vec = self._to_unit_tensor(query)
 
-        # Cosine similarity via dot product (both matrix and query are L2 normalized)
-        scores = torch.matmul(self.embedding_matrix, q_vec)  # (N,)
+        with self._lock:
+            if len(self.doc_ids) == 0 or self.embedding_matrix is None:
+                return []
 
-        k = min(top_k, len(self.doc_ids))
-        top_scores, top_indices = torch.topk(scores, k=k, largest=True)
+            # Cosine similarity via dot product (both matrix and query are L2 normalized)
+            scores = torch.matmul(self.embedding_matrix, q_vec)  # (N,)
 
-        results = []
-        for rank, (score_val, idx_val) in enumerate(zip(top_scores.tolist(), top_indices.tolist()), start=1):
-            doc_id = self.doc_ids[idx_val]
-            doc = self.documents[doc_id]
-            results.append(
-                SearchResult(
-                    doc_id=doc.doc_id,
-                    score=float(score_val),
-                    text=doc.text,
-                    metadata=dict(doc.metadata),
-                    url=doc.url,
-                    rank=rank,
-                    sub_scores={"dense": float(score_val)},
+            k = min(top_k, len(self.doc_ids))
+            top_scores, top_indices = torch.topk(scores, k=k, largest=True)
+
+            results = []
+            for rank, (score_val, idx_val) in enumerate(zip(top_scores.tolist(), top_indices.tolist()), start=1):
+                doc_id = self.doc_ids[idx_val]
+                doc = self.documents[doc_id]
+                results.append(
+                    SearchResult(
+                        doc_id=doc.doc_id,
+                        score=float(score_val),
+                        text=doc.text,
+                        metadata=dict(doc.metadata),
+                        url=doc.url,
+                        rank=rank,
+                        sub_scores={"dense": float(score_val)},
+                    )
                 )
-            )
 
-        return results
+            return results
 
     def clear(self) -> None:
         """Clear the entire index."""
-        self.documents.clear()
-        self.doc_ids.clear()
-        self.embedding_matrix = None
+        with self._lock:
+            self.documents.clear()
+            self.doc_ids.clear()
+            self.embedding_matrix = None
 
     def __len__(self) -> int:
-        return len(self.doc_ids)
+        with self._lock:
+            return len(self.doc_ids)

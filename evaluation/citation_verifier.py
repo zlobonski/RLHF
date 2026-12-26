@@ -116,8 +116,9 @@ class CitationVerifier:
 
     @staticmethod
     def tokenize_words(text: str) -> list[str]:
-        """Normalize text into lowercase alphanumeric word tokens."""
-        return re.findall(r"\b[a-zA-Z0-9_-]+\b", text.lower())
+        """Normalize text into lowercase alphanumeric word tokens, preserving contractions."""
+        normalized = text.replace("’", "'").lower()
+        return re.findall(r"\b[a-z0-9_-]+(?:'[a-z]+)?\b", normalized)
 
     @staticmethod
     def _tokens_match(t1: str, t2: str) -> bool:
@@ -226,27 +227,48 @@ class CitationVerifier:
         return tags
 
     def split_sentences_safely(self, text: str) -> list[tuple[str, int, int]]:
-        """Split text into sentences while protecting abbreviations and citations."""
-        masked = text
-        placeholders = {}
-        for idx, abbr in enumerate(self.ABBREVIATIONS):
-            token = f"__ABBR_{idx}__"
-            placeholders[token] = abbr
-            pattern = re.compile(re.escape(abbr), re.IGNORECASE)
-            masked = pattern.sub(token, masked)
+        """Split text into sentences in original character coordinates while protecting abbreviations."""
+        if not text or not text.strip():
+            return []
 
-        sentence_spans = []
-        pattern = re.compile(r"([^.!?\n]+[.!?\n]*)", re.DOTALL)
+        # Replace abbreviation periods (and decimal points) with same-length sentinel chars
+        # so match.start()/match.end() stay 1:1 aligned with original text offsets!
+        chars = list(text)
+        abbr_sorted = sorted(self.ABBREVIATIONS, key=len, reverse=True)
+        for abbr in abbr_sorted:
+            pat = re.compile(r"\b" + re.escape(abbr), re.IGNORECASE)
+            for m in pat.finditer(text):
+                for pos in range(m.start(), m.end()):
+                    if chars[pos] == ".":
+                        chars[pos] = "\x00"
+
+        for m in re.finditer(r"\d\.\d", text):
+            chars[m.start() + 1] = "\x00"
+
+        for m in re.finditer(r"https?://\S+", text):
+            for pos in range(m.start(), m.end()):
+                if chars[pos] in ".!?":
+                    chars[pos] = "\x00"
+
+        masked = "".join(chars)
+        sentence_spans: list[tuple[str, int, int]] = []
+        pattern = re.compile(
+            r"([^.!?\n]+[.!?]+(?:\s*\[[^\]]+\](?:\(https?://[^)]+\))?)*[\s\n]*|[^.!?\n]+\n*)",
+            re.DOTALL,
+        )
         for match in pattern.finditer(masked):
-            s_text = match.group(1).strip()
+            raw_slice = text[match.start() : match.end()]
+            s_text = raw_slice.strip()
             if not s_text:
                 continue
-            for token, abbr in placeholders.items():
-                s_text = s_text.replace(token, abbr)
-            sentence_spans.append((s_text, match.start(), match.end()))
+            lead = len(raw_slice) - len(raw_slice.lstrip())
+            trail = len(raw_slice) - len(raw_slice.rstrip())
+            sentence_spans.append((s_text, match.start() + lead, match.end() - trail))
 
         if not sentence_spans and text.strip():
-            sentence_spans = [(text.strip(), 0, len(text.strip()))]
+            s_text = text.strip()
+            start = text.find(s_text)
+            sentence_spans = [(s_text, start, start + len(s_text))]
 
         return sentence_spans
 
@@ -267,10 +289,10 @@ class CitationVerifier:
         claims: list[SentenceClaim] = []
 
         for s_idx, (s_text, start_pos, end_pos) in enumerate(spans):
-            # Find all citations belonging to this sentence
+            # Find all citations belonging to this sentence in exact original coordinates
             s_citations = [
                 c for c in raw_citations
-                if c.start_char >= start_pos and c.end_char <= end_pos + 10
+                if c.start_char >= start_pos and c.end_char <= end_pos
             ]
 
             # Strip bracketed numeric and link citations from the claim
@@ -372,18 +394,18 @@ class CitationVerifier:
         claims = self.segment_claims(response)
         doc_map = reference_documents or {}
 
-        def get_context_for_citation(tag: CitationTag) -> str:
+        def _normalize_key(raw_key: str) -> str:
+            return re.sub(r"[\[\(\]\)]", "", str(raw_key)).strip().lower()
+
+        normalized_doc_map = {_normalize_key(k): v for k, v in doc_map.items()}
+
+        def get_context_for_index(idx: str) -> str:
             if not doc_map:
                 return ground_truth_context
-            for idx in tag.normalized_indices:
-                if idx in doc_map:
-                    return doc_map[idx]
-                clean_idx = re.sub(r"[\[\(\]\)]", "", idx).strip().lower()
-                for k, v in doc_map.items():
-                    k_clean = re.sub(r"[\[\(\]\)]", "", str(k)).strip().lower()
-                    if clean_idx == k_clean or clean_idx in k_clean or k_clean in clean_idx:
-                        return v
-            return ""
+            if idx in doc_map:
+                return doc_map[idx]
+            clean_idx = _normalize_key(idx)
+            return normalized_doc_map.get(clean_idx, "")
 
         factual_claims = [c for c in claims if c.is_factual]
         total_citations_count = 0
@@ -411,18 +433,37 @@ class CitationVerifier:
             else:
                 has_supporting_citation = False
                 for cite in claim.citations:
-                    num_indices = len(cite.normalized_indices)
-                    total_citations_count += num_indices
-                    cite_context = get_context_for_citation(cite)
-                    is_cite_valid, _ = self.check_entailment(claim.clean_claim, cite_context)
+                    indices = cite.normalized_indices
+                    # Markdown links emit [url, title] as aliases for one citation
+                    if cite.tag_type == "markdown_url":
+                        total_citations_count += 1
+                        cite_context = ""
+                        for alias in indices:
+                            cite_context = get_context_for_index(alias)
+                            if cite_context:
+                                break
+                        is_cite_valid, _ = self.check_entailment(claim.clean_claim, cite_context)
+                        if is_cite_valid:
+                            valid_citations_count += 1
+                            has_supporting_citation = True
+                            claim.supporting_citations.append(indices[0])
+                        else:
+                            hallucinated_citations.append(indices[0])
+                            claim.unsupported_citations.append(indices[0])
+                        continue
 
-                    if is_cite_valid:
-                        valid_citations_count += num_indices
-                        has_supporting_citation = True
-                        claim.supporting_citations.extend(cite.normalized_indices)
-                    else:
-                        hallucinated_citations.extend(cite.normalized_indices)
-                        claim.unsupported_citations.extend(cite.normalized_indices)
+                    for idx in indices:
+                        total_citations_count += 1
+                        cite_context = get_context_for_index(idx)
+                        is_cite_valid, _ = self.check_entailment(claim.clean_claim, cite_context)
+
+                        if is_cite_valid:
+                            valid_citations_count += 1
+                            has_supporting_citation = True
+                            claim.supporting_citations.append(idx)
+                        else:
+                            hallucinated_citations.append(idx)
+                            claim.unsupported_citations.append(idx)
 
                 claim.supported_by_citations = has_supporting_citation
                 if has_supporting_citation:

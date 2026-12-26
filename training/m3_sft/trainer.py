@@ -166,29 +166,36 @@ class SFTTrainer:
                 continue
 
             _, loss = self.model(x, targets=y)
-            if loss is not None and not torch.isnan(loss):
-                total_loss += loss.item()
-                steps += 1
+            if loss is None or not torch.isfinite(loss):
+                return float("inf"), float("inf")
+            total_loss += loss.item()
+            steps += 1
 
-        avg_loss = (total_loss / max(1, steps)) if steps > 0 else 4.0
+        if steps == 0:
+            return float("inf"), float("inf")
+        avg_loss = total_loss / steps
         perplexity = math.exp(min(avg_loss, 20.0))
         return avg_loss, perplexity
 
     def generate_sample(
-        self, prompt_text: str, max_new_tokens: int = 60, temperature: float = 0.8
+        self,
+        prompt_text: str,
+        max_new_tokens: int = 60,
+        temperature: float = 0.8,
+        preformatted: bool = False,
     ) -> str:
         """Autoregressively sample tokens from prompt using model generator."""
         self.model.eval()
-        # Ensure prompt has assistant delimiter if raw user text
-        if "<|im_start|>" not in prompt_text:
+        if preformatted:
+            formatted_prompt = prompt_text
+        else:
             formatted_prompt = ChatMLFormatter.format_prompt_only([
                 ChatMessage(role="user", content=prompt_text)
             ])
-        else:
-            formatted_prompt = prompt_text
 
         prompt_tokens = self.tokenizer.encode(formatted_prompt)
-        max_prompt = max(1, self.model.config.block_size - max_new_tokens - 1)
+        eff_new_tokens = max(1, min(max_new_tokens, self.model.config.block_size - 1))
+        max_prompt = max(1, self.model.config.block_size - eff_new_tokens)
         prompt_tokens = prompt_tokens[-max_prompt:]
         if not prompt_tokens:
             prompt_tokens = [0]
@@ -196,7 +203,7 @@ class SFTTrainer:
         context = torch.tensor([prompt_tokens], dtype=torch.long, device=self.device)
         generated = self.model.generate(
             context,
-            max_new_tokens=max_new_tokens,
+            max_new_tokens=eff_new_tokens,
             temperature=temperature,
             top_k=10,
         )

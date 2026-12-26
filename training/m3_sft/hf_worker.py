@@ -20,6 +20,33 @@ from evaluation.benchmark_suite import GoldenBenchmarkSuite
 from evaluation.statistical_gating import GateDecision, StatisticalReleaseGate
 
 
+def _sanitize_special_tokens(text: str) -> str:
+    """Neutralize ChatML/EOS special tokens embedded in untrusted web text."""
+    return (
+        text.replace("<|im_start|>", "[im_start]")
+        .replace("<|im_end|>", "[im_end]")
+        .replace("<|endoftext|>", "[endoftext]")
+    )
+
+
+def _build_stratified_pairs(
+    anchor: list[tuple[str, str]], web: list[tuple[str, str]]
+) -> list[tuple[str, str]]:
+    """Interleave 70% anchor and 30% web pairs using independent pool counters (no modulo drops)."""
+    total = max(len(anchor), len(web)) * 10
+    pairs: list[tuple[str, str]] = []
+    anchor_idx = 0
+    web_idx = 0
+    for step in range(total):
+        if step % 10 < 7:
+            pairs.append(anchor[anchor_idx % len(anchor)])
+            anchor_idx += 1
+        else:
+            pairs.append(web[web_idx % len(web)])
+            web_idx += 1
+    return pairs
+
+
 def _anchor_examples() -> list[tuple[str, str]]:
     examples = []
     for sample in DEFAULT_ANCHOR_BASELINE:
@@ -63,7 +90,10 @@ def _read_web_examples(corpus_path: Path) -> list[tuple[str, str]]:
                         "as 'reviewed' before it can be used for SFT."
                     )
 
-                excerpt = text[:600]
+                excerpt = _sanitize_special_tokens(text[:600])
+                safe_url = _sanitize_special_tokens(str(url))
+                safe_instruction = _sanitize_special_tokens(instruction.strip())
+                safe_answer = _sanitize_special_tokens(answer.strip())
                 normalized_answer = " ".join(answer.split()).casefold()
                 normalized_source = " ".join(text.split()).casefold()
                 if normalized_answer == normalized_source:
@@ -72,8 +102,8 @@ def _read_web_examples(corpus_path: Path) -> list[tuple[str, str]]:
                     )
                 examples.append(
                     (
-                        f"{instruction.strip()}\n\nSource URL: {url}\n\n{excerpt}",
-                        f"{answer.strip()}\n\nSource: {url}",
+                        f"{safe_instruction}\n\nSource URL: {safe_url}\n\n{excerpt}",
+                        f"{safe_answer}\n\nSource: {safe_url}",
                     )
                 )
     return examples
@@ -204,11 +234,7 @@ class HuggingFaceLoRAWorker:
                 "attention_mask": attention_mask,
             }
         anchor = _anchor_examples()
-        anchor = _anchor_examples()
-        pairs = [
-            (anchor[index % len(anchor)] if index % 10 < 7 else web[index % len(web)])
-            for index in range(max(len(anchor), len(web)) * 10)
-        ]
+        pairs = _build_stratified_pairs(anchor, web)
         dataset = CompletionDataset(pairs)
         model = AutoModelForCausalLM.from_pretrained(
             self.base_model,
@@ -290,17 +316,22 @@ class HuggingFaceLoRAWorker:
         model.save_pretrained(merged_dir, safe_serialization=True)
         tokenizer.save_pretrained(merged_dir)
         model_tag = f"rlhf-candidate-{int(time.time())}-{uuid4().hex[:6]}"
+        merged_resolved = str(merged_dir.resolve())
+        if any(ch in merged_resolved for ch in ("\n", "\r", '"', "\x00")):
+            raise ValueError(f"Unsafe merged model path for Modelfile: {merged_resolved!r}")
         modelfile = run_dir / "Modelfile"
-        modelfile.write_text(f"FROM {merged_dir.resolve()}\n", encoding="utf-8")
+        modelfile.write_text(f'FROM "{merged_resolved}"\n', encoding="utf-8")
         ollama = shutil.which("ollama")
         if ollama is None:
             raise RuntimeError("Ollama CLI was not found; candidate remains saved but undeployed.")
+        ollama_env = {**os.environ, "OLLAMA_HOST": self.ollama_url}
         subprocess.run(
-            [ollama, "create", model_tag, "-f", str(modelfile)],
+            [ollama, "create", model_tag, "-f", str(modelfile.resolve())],
             check=True,
             capture_output=True,
             text=True,
             timeout=1800,
+            env=ollama_env,
         )
         self._probe_candidate(model_tag)
         return {
@@ -371,6 +402,7 @@ class HuggingFaceLoRAWorker:
             with torch.inference_mode():
                 output = model.generate(
                     input_ids,
+                    attention_mask=torch.ones_like(input_ids),
                     max_new_tokens=120,
                     do_sample=False,
                     pad_token_id=tokenizer.pad_token_id,

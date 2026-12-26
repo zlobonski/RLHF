@@ -96,9 +96,20 @@ class CausalAttentionWithKVCache(nn.Module):
                 out = head_out.transpose(1, 2).contiguous().view(B, T, C)
                 return self.out_proj(out)
 
-        # 3. Standard full context causal attention (Pre-fill / Training)
-        scores = torch.matmul(q, k.transpose(-2, -1)) * self.scale  # (B, nh, T, T)
-        mask = self.tril_mask[:, :, :T, :T]
+        # 3. Standard full context / chunked-prefill causal attention
+        scores = torch.matmul(q, k.transpose(-2, -1)) * self.scale  # (B, nh, T, total_k_len)
+        total_k_len = k.shape[2]
+        if T > self.tril_mask.size(-1):
+            raise ValueError(f"Sequence length {T} exceeds block_size {self.tril_mask.size(-1)}")
+        causal_part = self.tril_mask[:, :, :T, :T]
+        past_len = total_k_len - T
+        if past_len > 0:
+            past_ones = torch.ones(
+                (1, 1, T, past_len), device=x.device, dtype=causal_part.dtype
+            )
+            mask = torch.cat([past_ones, causal_part], dim=-1)
+        else:
+            mask = causal_part
         scores = scores.masked_fill(mask == 0, float("-inf"))
         weights = F.softmax(scores, dim=-1)
 

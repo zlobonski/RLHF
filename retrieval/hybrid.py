@@ -1,4 +1,5 @@
 from collections import defaultdict
+import threading
 from typing import Any, Callable, Dict, List, Optional, Sequence, Union
 
 import numpy as np
@@ -34,16 +35,20 @@ class HybridRetriever:
         self.dense_weight = float(dense_weight)
 
         self.documents: Dict[str, RetrievalDocument] = {}
+        self.documents.update(self.bm25.documents)
+        self.documents.update(self.dense.documents)
+        self._lock = threading.RLock()
 
     def add_document(
         self,
         document: RetrievalDocument,
         embedding: Optional[Union[torch.Tensor, np.ndarray, Sequence[float]]] = None,
     ) -> None:
-        """Index a document into both BM25 and Dense indices."""
-        self.documents[document.doc_id] = document
-        self.bm25.add_document(document)
-        self.dense.add_document(document, embedding=embedding)
+        """Index a document atomically into both BM25 and Dense indices."""
+        with self._lock:
+            self.dense.add_document(document, embedding=embedding)
+            self.bm25.add_document(document)
+            self.documents[document.doc_id] = document
 
     def add_documents(
         self,
@@ -51,16 +56,21 @@ class HybridRetriever:
         embeddings: Optional[Sequence[Union[torch.Tensor, np.ndarray, Sequence[float]]]] = None,
     ) -> None:
         """Batch add documents into both indices."""
-        for i, doc in enumerate(documents):
-            emb = embeddings[i] if embeddings is not None else None
-            self.add_document(doc, embedding=emb)
+        if embeddings is not None and len(embeddings) != len(documents):
+            raise ValueError(
+                f"Length mismatch between documents ({len(documents)}) and embeddings ({len(embeddings)})."
+            )
+        with self._lock:
+            for i, doc in enumerate(documents):
+                emb = embeddings[i] if embeddings is not None else None
+                self.add_document(doc, embedding=emb)
 
     def remove_document(self, doc_id: str) -> None:
-        """Remove document from both indices."""
-        if doc_id in self.documents:
-            del self.documents[doc_id]
-        self.bm25.remove_document(doc_id)
-        self.dense.remove_document(doc_id)
+        """Remove document atomically from both indices."""
+        with self._lock:
+            self.bm25.remove_document(doc_id)
+            self.dense.remove_document(doc_id)
+            self.documents.pop(doc_id, None)
 
     def retrieve(
         self,
@@ -72,43 +82,45 @@ class HybridRetriever:
         alpha: float = 0.5,
         candidate_pool_multiplier: int = 4,
     ) -> List[SearchResult]:
-        """Perform hybrid retrieval blending lexical BM25 and dense semantic search.
-
-        Args:
-            query: Natural language query string.
-            query_embedding: Optional precomputed vector for the query.
-            top_k: Number of final ranked documents to return.
-            fusion_mode: 'rrf' (Reciprocal Rank Fusion) or 'blend' (Convex Score Blending).
-            k_rrf: Smoothing constant for RRF (defaults to self.k_rrf = 60).
-            alpha: Weight for BM25 when fusion_mode='blend' (range [0, 1]).
-            candidate_pool_multiplier: Multiplier to expand candidate search pool from each index.
-
-        Returns:
-            List of fused SearchResult objects ranked descending.
-        """
-        if len(self.documents) == 0:
+        """Perform hybrid retrieval blending lexical BM25 and dense semantic search."""
+        if top_k < 0:
+            raise ValueError(f"top_k must be non-negative, got {top_k}")
+        if top_k == 0:
             return []
 
-        pool_size = max(top_k * candidate_pool_multiplier, 20)
-        bm25_results = self.bm25.search(query, top_k=pool_size)
-        dense_results = self.dense.search(query_embedding if query_embedding is not None else query, top_k=pool_size)
+        eff_k_rrf = self.k_rrf if k_rrf is None else int(k_rrf)
+        if eff_k_rrf < 0:
+            raise ValueError(f"k_rrf must be non-negative, got {eff_k_rrf}")
 
-        if fusion_mode == "rrf":
-            return self._fuse_rrf(
-                bm25_results=bm25_results,
-                dense_results=dense_results,
-                top_k=top_k,
-                k_rrf=k_rrf or self.k_rrf,
+        with self._lock:
+            if len(self.documents) == 0:
+                return []
+
+            pool_size = max(top_k * candidate_pool_multiplier, 20)
+            bm25_results = self.bm25.search(query, top_k=pool_size)
+            dense_results = self.dense.search(
+                query_embedding if query_embedding is not None else query,
+                top_k=pool_size,
             )
-        elif fusion_mode == "blend":
-            return self._fuse_convex(
-                bm25_results=bm25_results,
-                dense_results=dense_results,
-                top_k=top_k,
-                alpha=alpha,
-            )
-        else:
-            raise ValueError(f"Unknown fusion_mode '{fusion_mode}'. Must be 'rrf' or 'blend'.")
+
+            if fusion_mode == "rrf":
+                return self._fuse_rrf(
+                    bm25_results=bm25_results,
+                    dense_results=dense_results,
+                    top_k=top_k,
+                    k_rrf=eff_k_rrf,
+                )
+            elif fusion_mode == "blend":
+                if not (0.0 <= alpha <= 1.0):
+                    raise ValueError(f"alpha must be in [0.0, 1.0], got {alpha}")
+                return self._fuse_convex(
+                    bm25_results=bm25_results,
+                    dense_results=dense_results,
+                    top_k=top_k,
+                    alpha=alpha,
+                )
+            else:
+                raise ValueError(f"Unknown fusion_mode '{fusion_mode}'. Must be 'rrf' or 'blend'.")
 
     def _fuse_rrf(
         self,
@@ -133,7 +145,7 @@ class HybridRetriever:
             meta_tracker[res.doc_id]["dense_score"] = res.score
             meta_tracker[res.doc_id]["dense_rank"] = rank
 
-        sorted_items = sorted(rrf_scores.items(), key=lambda item: item[1], reverse=True)[:top_k]
+        sorted_items = sorted(rrf_scores.items(), key=lambda item: (-item[1], item[0]))[:top_k]
 
         final_results = []
         for rank, (doc_id, fused_score) in enumerate(sorted_items, start=1):
@@ -206,7 +218,7 @@ class HybridRetriever:
                 "dense_norm": d_score,
             }
 
-        sorted_items = sorted(blended_scores.items(), key=lambda item: item[1], reverse=True)[:top_k]
+        sorted_items = sorted(blended_scores.items(), key=lambda item: (-item[1], item[0]))[:top_k]
 
         final_results = []
         for rank, (doc_id, score) in enumerate(sorted_items, start=1):
@@ -227,10 +239,12 @@ class HybridRetriever:
 
     def clear(self) -> None:
         """Clear all indexed documents."""
-        self.documents.clear()
-        self.bm25.clear()
-        self.dense.clear()
+        with self._lock:
+            self.documents.clear()
+            self.bm25.clear()
+            self.dense.clear()
 
     def __len__(self) -> int:
-        return len(self.documents)
+        with self._lock:
+            return len(self.documents)
 

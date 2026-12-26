@@ -35,6 +35,7 @@ class C4QualityFilter:
         self,
         min_words: int = 50,
         max_words: int = 100_000,
+        max_chars: int = 1_000_000,
         max_line_repetition_rate: float = 0.20,
         max_char_repetition_rate: float = 0.15,
         min_stopword_density: float = 0.10,
@@ -42,6 +43,7 @@ class C4QualityFilter:
     ):
         self.min_words = min_words
         self.max_words = max_words
+        self.max_chars = max_chars
         self.max_line_repetition_rate = max_line_repetition_rate
         self.max_char_repetition_rate = max_char_repetition_rate
         self.min_stopword_density = min_stopword_density
@@ -57,7 +59,10 @@ class C4QualityFilter:
             return False, "EMPTY_TEXT", {"word_count": 0}
 
         cleaned = text.strip()
-        words = re.findall(r"\b\w+\b", cleaned.lower())
+        if len(cleaned) > self.max_chars:
+            return False, f"CHAR_COUNT_TOO_HIGH ({len(cleaned)} > {self.max_chars})", {"char_count": len(cleaned)}
+
+        words = re.findall(r"\b\w+(?:'\w+)?\b", cleaned.replace("’", "'").lower())
         word_count = len(words)
 
         # 1. Word Count Bound [min_words, max_words]
@@ -125,7 +130,7 @@ class C4QualityFilter:
         return True, "PASSED", metrics
 
     def _compute_char_ngram_repetition(self, text: str, n: int = 4) -> float:
-        """Measure whether one character n-gram dominates the normalized text."""
+        """Detect both short-period (n-gram dominance) and longer-period (duplicate 10-gram) loops."""
         normalized = re.sub(r"\s+", "", text.lower())
         total_ngrams = len(normalized) - n + 1
         if total_ngrams < n:
@@ -136,4 +141,18 @@ class C4QualityFilter:
             gram = normalized[i : i + n]
             counts[gram] = counts.get(gram, 0) + 1
 
-        return max(counts.values()) / float(total_ngrams)
+        max_short_rate = max(counts.values()) / float(total_ngrams)
+
+        # Also measure duplicate 10-gram fraction to catch repeating loops of period >= 7 chars
+        long_n = 10
+        total_long = len(normalized) - long_n + 1
+        if total_long >= long_n:
+            long_counts: dict[str, int] = {}
+            for i in range(total_long):
+                gram = normalized[i : i + long_n]
+                long_counts[gram] = long_counts.get(gram, 0) + 1
+            dup_long_rate = sum(c - 1 for c in long_counts.values() if c > 1) / float(total_long)
+        else:
+            dup_long_rate = 0.0
+
+        return max(max_short_rate, dup_long_rate)

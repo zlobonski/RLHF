@@ -57,10 +57,10 @@ class MinHashLSH:
         if not shingles:
             return [0] * self.num_perm
 
-        # 64-bit integer hashes for each shingle
+        # Deduplicated non-negative shingle hashes strictly within universal hash domain [0, p)
         shingle_hashes = [
-            mmh3.hash64(s)[0] & 0x7FFFFFFFFFFFFFFF  # non-negative 63-bit int
-            for s in shingles
+            (mmh3.hash64(s)[0] & 0x7FFFFFFFFFFFFFFF) % MERSENNE_PRIME
+            for s in set(shingles)
         ]
 
         # MinHash vector: min_s ((a_i * s + b_i) mod p)
@@ -114,7 +114,7 @@ class MinHashLSH:
         max_sim = 0.0
         best_match = None
 
-        for doc_id in candidates:
+        for doc_id in sorted(candidates):
             cand_sig = self.signatures.get(doc_id)
             if cand_sig is None:
                 continue
@@ -123,13 +123,22 @@ class MinHashLSH:
                 max_sim = sim
                 best_match = doc_id
 
-            if max_sim >= thresh:
-                return True, max_sim, best_match
-
         return (max_sim >= thresh), max_sim, best_match
 
     def index(self, doc_id: str, signature: list[int]) -> None:
-        """Register document signature into LSH hash tables."""
+        """Register document signature into LSH hash tables, pruning any stale entries for doc_id."""
+        old_sig = self.signatures.get(doc_id)
+        if old_sig is not None:
+            for band_idx in range(self.num_bands):
+                start = band_idx * self.rows_per_band
+                end = start + self.rows_per_band
+                old_key = (band_idx, self._hash_band(old_sig[start:end]))
+                bucket = self.buckets.get(old_key)
+                if bucket is not None:
+                    self.buckets[old_key] = [d for d in bucket if d != doc_id]
+                    if not self.buckets[old_key]:
+                        del self.buckets[old_key]
+
         self.signatures[doc_id] = signature
 
         for band_idx in range(self.num_bands):
@@ -141,7 +150,8 @@ class MinHashLSH:
             key = (band_idx, band_hash)
             if key not in self.buckets:
                 self.buckets[key] = []
-            self.buckets[key].append(doc_id)
+            if doc_id not in self.buckets[key]:
+                self.buckets[key].append(doc_id)
 
     def size(self) -> int:
         """Return total number of indexed documents."""

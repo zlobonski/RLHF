@@ -68,16 +68,19 @@ class PPOLoss(nn.Module):
         """
         device = policy_log_probs.device
         mask = action_mask.to(device).float()
+        active_bool = mask.bool()
         num_active = mask.sum().clamp(min=1.0)
 
-        # 1. Clipped Surrogate Policy Loss
-        log_ratio = policy_log_probs - old_log_probs
+        # 1. Clipped Surrogate Policy Loss (mask & clamp before exp to prevent inf * 0.0 = NaN)
+        raw_log_ratio = policy_log_probs - old_log_probs
+        log_ratio = torch.where(active_bool, raw_log_ratio.clamp(min=-20.0, max=20.0), torch.zeros_like(raw_log_ratio))
         ratio = torch.exp(log_ratio)  # ρ_t
 
-        surr1 = ratio * advantages
-        surr2 = torch.clamp(ratio, 1.0 - self.clip_ratio, 1.0 + self.clip_ratio) * advantages
-        policy_loss_per_token = -torch.min(surr1, surr2)
-        policy_loss = (policy_loss_per_token * mask).sum() / num_active
+        safe_advantages = torch.where(active_bool, advantages, torch.zeros_like(advantages))
+        surr1 = ratio * safe_advantages
+        surr2 = torch.clamp(ratio, 1.0 - self.clip_ratio, 1.0 + self.clip_ratio) * safe_advantages
+        policy_loss_per_token = torch.where(active_bool, -torch.min(surr1, surr2), torch.zeros_like(surr1))
+        policy_loss = policy_loss_per_token.sum() / num_active
 
         # 2. Clipped Value Function Loss
         if self.clip_value > 0.0:
@@ -90,11 +93,11 @@ class PPOLoss(nn.Module):
         else:
             vf_loss_per_token = 0.5 * ((values - returns) ** 2)
 
-        vf_loss = (vf_loss_per_token * mask).sum() / num_active
+        vf_loss = torch.where(active_bool, vf_loss_per_token, torch.zeros_like(vf_loss_per_token)).sum() / num_active
 
         # 3. Policy Entropy Regularization
         if entropy is not None:
-            mean_entropy = (entropy * mask).sum() / num_active
+            mean_entropy = torch.where(active_bool, entropy, torch.zeros_like(entropy)).sum() / num_active
         else:
             mean_entropy = torch.tensor(0.0, device=device)
 
@@ -103,7 +106,6 @@ class PPOLoss(nn.Module):
 
         # 5. Diagnostic Metrics
         with torch.no_grad():
-            active_bool = mask.bool()
             if active_bool.any():
                 active_ratio = ratio[active_bool]
                 clipped_mask = (active_ratio < 1.0 - self.clip_ratio) | (

@@ -1,5 +1,6 @@
 """Training pipeline for Mini-GPT Transformer on TinyShakespeare."""
 
+from dataclasses import asdict
 import math
 from pathlib import Path
 import sys
@@ -155,7 +156,7 @@ def train(
         ckpt_path = checkpoint_dir / "minigpt_shakespeare.pt"
         torch.save(
             {
-                "config": config,
+                "config": asdict(config),
                 "model_state_dict": model.state_dict(),
                 "vocab": tokenizer.vocab,
                 "final_val_loss": losses["val"],

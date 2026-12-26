@@ -301,22 +301,26 @@ def compute_paired_bootstrap(
 def compute_wilcoxon_signed_rank(
     cand_scores: list[float],
     base_scores: list[float],
+    alternative: str = "two-sided",
 ) -> tuple[float, float]:
     """Compute Wilcoxon signed-rank test on paired continuous score arrays.
 
     Returns:
         (wilcoxon_stat, p_value)
     """
+    if not cand_scores or len(cand_scores) != len(base_scores):
+        raise ValueError(
+            f"Score arrays must be non-empty and equal length ({len(cand_scores)} vs {len(base_scores)})"
+        )
     deltas = [c - b for c, b in zip(cand_scores, base_scores)]
     non_zeros = [d for d in deltas if abs(d) > 1e-6]
 
     if not non_zeros:
-        # All differences are identical
+        # All differences are identical within floating-point tolerance
         return 0.0, 1.0
 
     try:
-        # Wilcoxon test with Pratt zero method or Wilcoxon standard
-        res = stats.wilcoxon(deltas, zero_method="wilcox", alternative="two-sided")
+        res = stats.wilcoxon(non_zeros, zero_method="wilcox", alternative=alternative)
         return float(res.statistic), float(res.pvalue)
     except Exception as e:
         logger.warning(f"Wilcoxon computation fallback: {e}")
@@ -338,6 +342,10 @@ def compute_mcnemar_discordance(
     Returns:
         (chi2_stat, p_value, improvements, regressions, tied_passes, tied_fails, regression_ratio)
     """
+    if not cand_scores or len(cand_scores) != len(base_scores):
+        raise ValueError(
+            f"Score arrays must be non-empty and equal length ({len(cand_scores)} vs {len(base_scores)})"
+        )
     improvements = 0  # b: cand >= tau, base < tau
     regressions = 0   # c: cand < tau, base >= tau
     tied_passes = 0   # both >= tau
@@ -399,8 +407,14 @@ class StatisticalReleaseGate:
                 are configured.
         """
         self.bootstrap_samples = int(bootstrap_samples)
+        if self.bootstrap_samples < 1:
+            raise ValueError("bootstrap_samples must be >= 1.")
         self.ci_level = float(ci_level)
+        if not (0.0 < self.ci_level < 1.0):
+            raise ValueError("ci_level must be strictly between 0 and 1.")
         self.alpha = float(alpha)
+        if not (0.0 < self.alpha < 1.0):
+            raise ValueError("alpha must be strictly between 0 and 1.")
         self.parity_delta = float(parity_delta)
         self.pass_threshold = float(pass_threshold)
         self.random_seed = int(random_seed)
@@ -411,9 +425,9 @@ class StatisticalReleaseGate:
             raise ValueError("min_improvement_delta must be finite and positive.")
         self.min_improvement_delta = min_improvement_delta
         if paired_delta_std is not None and (
-            not math.isfinite(paired_delta_std) or paired_delta_std < 0.0
+            not math.isfinite(paired_delta_std) or paired_delta_std <= 0.0
         ):
-            raise ValueError("paired_delta_std must be finite and non-negative.")
+            raise ValueError("paired_delta_std must be finite and strictly positive.")
         self.paired_delta_std = paired_delta_std
 
     def evaluate_gate(
@@ -457,8 +471,37 @@ class StatisticalReleaseGate:
                 recommendation_summary="Release BLOCKED: Evaluation suite has no test cases.",
             )
 
-        # 1. Strict score validation: fail-closed on missing, malformed, or out-of-range scores
+        # 1. Strict score validation: fail-closed on duplicate, missing, malformed, or out-of-range scores
+        if not isinstance(judge_inconsistency, (int, float)) or isinstance(judge_inconsistency, bool) or not math.isfinite(judge_inconsistency):
+            violated_checks.append("Invalid non-finite judge_inconsistency value.")
+            overall_boot = compute_paired_bootstrap([0.0], [4.0], num_replicates=10, seed=self.random_seed)
+            overall_hypo = HypothesisTestResult(0.0, 1.0, 0.0, 1.0, 0, 1, 0, 0, 1.0)
+            return GateReport(
+                decision=GateDecision.BLOCK_RELEASE,
+                overall_bootstrap=overall_boot,
+                overall_hypothesis=overall_hypo,
+                bucket_breakdown={},
+                power_analysis={"power": 0.0, "adequate_power": False, "sample_size": len(candidate_scores)},
+                passed_checks=[],
+                violated_checks=violated_checks,
+                recommendation_summary="Release BLOCKED: Non-finite judge_inconsistency provided.",
+            )
+
         suite_case_ids = {c.case_id for c in all_cases}
+        if len(suite_case_ids) != len(all_cases):
+            violated_checks.append("Benchmark suite contains duplicate case_id entries.")
+            overall_boot = compute_paired_bootstrap([0.0], [4.0], num_replicates=10, seed=self.random_seed)
+            overall_hypo = HypothesisTestResult(0.0, 1.0, 0.0, 1.0, 0, 1, 0, 0, 1.0)
+            return GateReport(
+                decision=GateDecision.BLOCK_RELEASE,
+                overall_bootstrap=overall_boot,
+                overall_hypothesis=overall_hypo,
+                bucket_breakdown={},
+                power_analysis={"power": 0.0, "adequate_power": False, "sample_size": len(suite_case_ids)},
+                passed_checks=[],
+                violated_checks=violated_checks,
+                recommendation_summary="Release BLOCKED: Duplicate case IDs detected in benchmark suite.",
+            )
         missing_cand = sorted(cid for cid in suite_case_ids if cid not in candidate_scores)
         missing_base = sorted(cid for cid in suite_case_ids if cid not in baseline_scores)
         extra_cand = sorted(cid for cid in candidate_scores if cid not in suite_case_ids)
@@ -529,7 +572,8 @@ class StatisticalReleaseGate:
             seed=self.random_seed,
         )
 
-        w_stat, w_p = compute_wilcoxon_signed_rank(cand_list, base_list)
+        w_stat, w_p = compute_wilcoxon_signed_rank(cand_list, base_list, alternative="two-sided")
+        _, w_p_regress = compute_wilcoxon_signed_rank(cand_list, base_list, alternative="less")
         m_stat, m_p, b, c, t_p, t_f, r_ratio = compute_mcnemar_discordance(
             cand_list, base_list, tau_pass=self.pass_threshold
         )
@@ -609,6 +653,7 @@ class StatisticalReleaseGate:
         core_reg = bucket_breakdown["core_domain"]["regressions"]
         regr_reg = bucket_breakdown["regression_replay"]["regressions"]
         core_delta = bucket_breakdown["core_domain"]["mean_delta"]
+        regr_delta = bucket_breakdown["regression_replay"]["mean_delta"]
         edge_delta = bucket_breakdown["edge_case"]["mean_delta"]
         adv_mean = bucket_breakdown["adversarial_bait"]["mean_candidate"]
 
@@ -661,16 +706,20 @@ class StatisticalReleaseGate:
             )
 
         # 6. Autonomous Gating Decision Matrix
+        # Use explicit one-sided Wilcoxon regression test (H1: median(Cand - Base) < 0)
+        # so skewed outliers cannot mask systematic regressions or cause false rollbacks.
         is_stat_sig_regress = (
             overall_boot.ci_upper < 0.0
-            or (overall_hypo.wilcoxon_p < self.alpha and overall_boot.mean_delta < 0.0)
+            or w_p_regress < self.alpha
             or (overall_hypo.mcnemar_p < self.alpha and overall_hypo.regressions > overall_hypo.improvements)
         )
         is_core_or_regr_violation = (
             core_reg > 0
             or regr_reg > 0
             or core_delta < -self.parity_delta
+            or regr_delta < -self.parity_delta
             or edge_delta < self.edge_case_delta_threshold
+            or adv_mean < self.pass_threshold
         )
 
         if is_core_or_regr_violation or is_stat_sig_regress:
@@ -702,12 +751,11 @@ class StatisticalReleaseGate:
             and adv_mean >= self.pass_threshold
             and edge_delta >= self.edge_case_delta_threshold
             and power_metrics["adequate_power"]
+            and self.min_improvement_delta is not None
+            and overall_boot.mean_delta >= self.min_improvement_delta
             and (
-                overall_boot.ci_lower > 0.0  # Statistically superior
-                or (
-                    overall_boot.ci_lower >= -self.parity_delta
-                    and overall_boot.mean_delta >= self.min_improvement_delta
-                )  # Non-inferior parity with minimum calibrated positive delta
+                overall_boot.ci_lower > 0.0
+                or overall_boot.ci_lower >= -self.parity_delta
             )
         ):
             decision = GateDecision.PROCEED_DEPLOY

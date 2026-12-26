@@ -74,11 +74,22 @@ class ChatMLFormatter:
     ASSISTANT_HEADER = "<|im_start|>assistant\n"
 
     @classmethod
+    def sanitize_content(cls, content: str) -> str:
+        """Neutralize literal ChatML control delimiters in untrusted turn content."""
+        return (
+            content.replace(cls.START_TAG, "[im_start]")
+            .replace(cls.END_TAG, "[im_end]")
+            .replace("<|endoftext|>", "[endoftext]")
+        )
+
+    @classmethod
     def format_dialogue(cls, messages: list[ChatMessage]) -> str:
         """Serialize a full conversational trajectory into a canonical ChatML string."""
         formatted_turns = []
         for msg in messages:
-            clean_content = msg.content.strip()
+            if msg.role not in ("system", "user", "assistant"):
+                raise ValueError(f"Unsupported ChatML role: {msg.role!r}")
+            clean_content = cls.sanitize_content(msg.content.strip())
             turn_str = f"{cls.START_TAG}{msg.role}\n{clean_content}{cls.END_TAG}\n"
             formatted_turns.append(turn_str)
         return "".join(formatted_turns)

@@ -71,9 +71,16 @@ class Value:
     def __pow__(self, exponent: Union[int, float]) -> Value:
         if not isinstance(exponent, (int, float)):
             raise TypeError(f"Exponent must be numeric, got {type(exponent)}")
+        if self.data < 0.0 and not float(exponent).is_integer():
+            raise ValueError(f"Cannot raise negative Value ({self.data}) to non-integer power {exponent}")
         out = Value(self.data**exponent, (self,), f"**{exponent}")
 
         def _backward() -> None:
+            if exponent == 0 or out.grad == 0.0:
+                return
+            if self.data == 0.0 and exponent < 1:
+                self.grad += float("inf") * out.grad
+                return
             self.grad += (exponent * (self.data ** (exponent - 1))) * out.grad
 
         out._backward = _backward
@@ -131,18 +138,28 @@ class Value:
         return out
 
     def backward(self) -> None:
-        """Execute reverse-mode automatic differentiation via topological sort."""
+        """Execute reverse-mode automatic differentiation via iterative topological sort."""
         topo: list[Value] = []
         visited: set[Value] = set()
+        stack: list[tuple[Value, bool]] = [(self, False)]
 
-        def build_topo(v: Value) -> None:
-            if v not in visited:
-                visited.add(v)
-                for child in v._prev:
-                    build_topo(child)
-                topo.append(v)
+        while stack:
+            node, expanded = stack.pop()
+            if expanded:
+                topo.append(node)
+                continue
+            if node in visited:
+                continue
+            visited.add(node)
+            stack.append((node, True))
+            for child in node._prev:
+                if child not in visited:
+                    stack.append((child, False))
 
-        build_topo(self)
+        # Reset non-leaf intermediate node gradients so repeated backward() calls on shared subgraphs stay exact
+        for node in topo:
+            if node._prev:
+                node.grad = 0.0
 
         # Base case seed: dL/dL = 1.0
         self.grad = 1.0

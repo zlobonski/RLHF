@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass, is_dataclass
 from pathlib import Path
 from typing import Callable, Optional, Sequence, Union
 
@@ -73,8 +73,14 @@ class GRPOTrainer:
         self.device = device or actor.device
         self.actor = actor.to(self.device)
 
+        actor_ptrs = {p.data_ptr() for p in self.actor.parameters()}
         self.ref_model = ref_model.to(self.device) if ref_model is not None else None
         if self.ref_model is not None:
+            ref_ptrs = {p.data_ptr() for p in self.ref_model.parameters()}
+            if actor_ptrs & ref_ptrs:
+                raise ValueError(
+                    "GRPOTrainer ref_model must not alias actor parameters; pass a deep copy."
+                )
             self.ref_model.eval()
             for p in self.ref_model.parameters():
                 p.requires_grad = False
@@ -119,10 +125,10 @@ class GRPOTrainer:
         rewards = rewards.to(self.device)
         B, T = input_ids.size()
 
-        # 1. Compute completion action mask
+        # 1. Compute completion action mask (position 0 has no causal prediction)
         action_mask = torch.zeros((B, T), dtype=torch.float32, device=self.device)
         for i in range(B):
-            p_len = int(prompt_lengths[i].item())
+            p_len = max(1, int(prompt_lengths[i].item()))
             action_mask[i, p_len:] = attention_mask[i, p_len:].float()
 
         # 2. Extract policy rollout log-probs in eval mode (Fix GAP-03)
@@ -163,50 +169,61 @@ class GRPOTrainer:
             Dictionary of metrics (loss, policy_loss, kl_loss, mean_ratio, clip_fraction).
         """
         self.actor.train()
+        # Disable dropout during GRPO updates to preserve exact ρ_t == 1 and KL == 0 at θ == θ_old == θ_ref
+        dropout_modules = [m for m in self.actor.modules() if isinstance(m, nn.Dropout)]
+        prev_dropout_modes = [m.training for m in dropout_modules]
+        for m in dropout_modules:
+            m.eval()
+
         batch = group_batch.to(self.device)
+        try:
+            # 1. Forward current policy to get new log-probabilities
+            new_log_probs, _ = compute_token_log_probs_and_entropy(
+                self.actor, batch.input_ids
+            )
 
-        # 1. Forward current policy to get new log-probabilities
-        new_log_probs, _ = compute_token_log_probs_and_entropy(
-            self.actor, batch.input_ids
-        )
+            # 2. Compute GRPO loss with DeepSeek unbiased KL penalty
+            loss, metrics = self.loss_fn(
+                policy_log_probs=new_log_probs,
+                old_log_probs=batch.old_log_probs,
+                advantages=batch.advantages,
+                action_mask=batch.action_mask,
+                ref_log_probs=batch.ref_log_probs,
+            )
 
-        # 2. Compute GRPO loss with DeepSeek unbiased KL penalty
-        loss, metrics = self.loss_fn(
-            policy_log_probs=new_log_probs,
-            old_log_probs=batch.old_log_probs,
-            advantages=batch.advantages,
-            action_mask=batch.action_mask,
-            ref_log_probs=batch.ref_log_probs,
-        )
+            # 3. Optimization step
+            self.optimizer.zero_grad(set_to_none=True)
+            loss.backward()
 
-        # 3. Optimization step
-        self.optimizer.zero_grad(set_to_none=True)
-        loss.backward()
+            if self.max_grad_norm > 0.0:
+                torch.nn.utils.clip_grad_norm_(self.actor.parameters(), self.max_grad_norm)
 
-        if self.max_grad_norm > 0.0:
-            torch.nn.utils.clip_grad_norm_(self.actor.parameters(), self.max_grad_norm)
-
-        self.optimizer.step()
-        return metrics
+            self.optimizer.step()
+            return metrics
+        finally:
+            for m, was_train in zip(dropout_modules, prev_dropout_modes):
+                m.train(was_train)
 
     def save_checkpoint(self, checkpoint_path: Union[str, Path]) -> None:
-        """Persist Actor checkpoint to disk."""
+        """Persist Actor checkpoint to disk (safe tensor-only format)."""
         path = Path(checkpoint_path)
         path.parent.mkdir(parents=True, exist_ok=True)
+        cfg = getattr(self.actor, "config", None)
+        cfg_dict = asdict(cfg) if is_dataclass(cfg) else None
         torch.save(
             {
                 "actor_state_dict": self.actor.state_dict(),
                 "optimizer_state_dict": self.optimizer.state_dict(),
-                "config": getattr(self.actor, "config", None),
+                "config": cfg_dict,
             },
             path,
         )
         logger.info(f"Saved GRPO Actor checkpoint to {path}")
 
     def load_checkpoint(self, checkpoint_path: Union[str, Path]) -> None:
-        """Load Actor state dict from checkpoint."""
+        """Load Actor state dict safely with weights_only=True."""
         path = Path(checkpoint_path)
-        checkpoint = torch.load(path, map_location=self.device, weights_only=False)
+        checkpoint = torch.load(path, map_location=self.device, weights_only=True)
         self.actor.load_state_dict(checkpoint["actor_state_dict"])
         if "optimizer_state_dict" in checkpoint:
             self.optimizer.load_state_dict(checkpoint["optimizer_state_dict"])

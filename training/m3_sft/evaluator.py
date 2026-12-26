@@ -99,11 +99,14 @@ class SFTRegressionEvaluator:
                 continue
 
             _, loss = model(x, targets=y)
-            if loss is not None and not torch.isnan(loss):
-                total_loss += loss.item()
-                steps += 1
+            if loss is None or not torch.isfinite(loss):
+                return float("inf")
+            total_loss += loss.item()
+            steps += 1
 
-        avg_loss = (total_loss / max(1, steps)) if steps > 0 else 4.0
+        if steps == 0:
+            return float("inf")
+        avg_loss = total_loss / steps
         return math.exp(min(avg_loss, 20.0))
 
     def evaluate_gate(
@@ -125,7 +128,24 @@ class SFTRegressionEvaluator:
             adapted_model, self.domain_eval_dataset
         )
 
-        # 3. Compute relative drift and gain percentages
+        # 3. Reject diverged / non-finite candidate models immediately (preventing NaN bypass)
+        if not (math.isfinite(adapted_anchor_ppl) and math.isfinite(adapted_domain_ppl)):
+            result = RegressionResult(
+                passed=False,
+                status="FAIL_FORGETTING",
+                base_anchor_ppl=base_anchor_ppl,
+                adapted_anchor_ppl=adapted_anchor_ppl,
+                anchor_drift_pct=float("inf"),
+                base_domain_ppl=base_domain_ppl,
+                adapted_domain_ppl=adapted_domain_ppl,
+                domain_gain_pct=float("-inf"),
+                drift_threshold_pct=self.drift_threshold_pct,
+                summary="Model diverged to non-finite loss/perplexity (NaN/Inf). Adapter rejected.",
+            )
+            logger.warning(f"SFT Regression Gate: FAIL_FORGETTING | {result.summary}")
+            return result
+
+        # 4. Compute relative drift and gain percentages
         # Positive drift means perplexity worsened on anchor
         anchor_drift_pct = (
             (adapted_anchor_ppl - base_anchor_ppl) / max(1e-6, base_anchor_ppl)

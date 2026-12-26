@@ -126,7 +126,15 @@ class BradleyTerryLoss(nn.Module):
 
         if target_margins is not None:
             target_margins = target_margins.to(delta_r.device)
-            loss_bt = F.softplus(-(delta_r - target_margins)).mean()
+            if self.margin > 0.0:
+                effective_margins = torch.where(
+                    target_margins != 0.0,
+                    target_margins,
+                    torch.full_like(target_margins, self.margin),
+                )
+            else:
+                effective_margins = target_margins
+            loss_bt = F.softplus(-(delta_r - effective_margins)).mean()
         elif self.margin > 0.0:
             loss_bt = F.softplus(-(delta_r - self.margin)).mean()
         else:

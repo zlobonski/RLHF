@@ -12,6 +12,7 @@ if str(PROJECT_ROOT) not in sys.path:
 
 from core.hardware import get_device_strategy
 from training.m1_bigram.tokenizer import CharTokenizer
+from training.m1_transformer.config import GPTConfig
 from training.m1_transformer.model import MiniGPT
 
 
@@ -30,8 +31,9 @@ def generate_text(
     if not ckpt_file.exists():
         raise FileNotFoundError(f"Checkpoint not found at {ckpt_file}. Run train.py first.")
 
-    checkpoint = torch.load(ckpt_file, map_location=device, weights_only=False)
-    config = checkpoint["config"]
+    checkpoint = torch.load(ckpt_file, map_location=device, weights_only=True)
+    raw_config = checkpoint["config"]
+    config = GPTConfig(**raw_config) if isinstance(raw_config, dict) else raw_config
     vocab = checkpoint["vocab"]
 
     tokenizer = CharTokenizer("".join(vocab))

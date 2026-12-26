@@ -113,41 +113,58 @@ class GRPOLoss(nn.Module):
         """
         device = policy_log_probs.device
         mask = action_mask.to(device).float()
+        active_bool = mask.bool()
         B, T = policy_log_probs.size()
 
         # Broadcast advantages of shape (B,) across sequence length (B, T)
-        adv_expanded = advantages.unsqueeze(-1).expand(B, T)
+        adv_expanded = torch.where(
+            active_bool,
+            advantages.unsqueeze(-1).expand(B, T),
+            torch.zeros_like(policy_log_probs),
+        )
 
-        # Probability ratio ρ_{i,t}
-        log_ratio = policy_log_probs - old_log_probs
+        # Probability ratio ρ_{i,t} (mask & clamp before exp to prevent inf * 0.0 = NaN)
+        raw_log_ratio = policy_log_probs - old_log_probs
+        log_ratio = torch.where(
+            active_bool,
+            raw_log_ratio.clamp(min=-20.0, max=20.0),
+            torch.zeros_like(raw_log_ratio),
+        )
         ratio = torch.exp(log_ratio)
 
         # Clipped surrogate objective
         surr1 = ratio * adv_expanded
         surr2 = torch.clamp(ratio, 1.0 - self.clip_ratio, 1.0 + self.clip_ratio) * adv_expanded
-        policy_surrogate = torch.min(surr1, surr2)  # Shape: (B, T)
+        policy_surrogate = torch.where(active_bool, torch.min(surr1, surr2), torch.zeros_like(surr1))
 
         # DeepSeek unbiased non-negative KL divergence estimator: u - log(u) - 1
         if ref_log_probs is not None and self.kl_coef > 0.0:
             ref_logp = ref_log_probs.to(device)
-            # u = exp(log π_ref - log π_policy)
-            log_u = ref_logp - policy_log_probs
+            raw_log_u = ref_logp - policy_log_probs
+            log_u = torch.where(
+                active_bool,
+                raw_log_u.clamp(min=-20.0, max=20.0),
+                torch.zeros_like(raw_log_u),
+            )
             u = torch.exp(log_u)
-            kl_div = u - log_u - 1.0  # Unconditionally >= 0
+            kl_div = torch.where(active_bool, u - log_u - 1.0, torch.zeros_like(log_u))
         else:
             kl_div = torch.zeros_like(policy_log_probs)
 
         # Composite per-token objective: maximize (surrogate - β * KL) => minimize -surrogate + β * KL
-        token_loss = -policy_surrogate + self.kl_coef * kl_div
+        token_loss = torch.where(
+            active_bool,
+            -policy_surrogate + self.kl_coef * kl_div,
+            torch.zeros_like(policy_surrogate),
+        )
 
         # Length normalization per sample (average over active completion tokens)
         completion_lengths = mask.sum(dim=-1).clamp(min=1.0)  # Shape: (B,)
-        sample_losses = (token_loss * mask).sum(dim=-1) / completion_lengths
+        sample_losses = token_loss.sum(dim=-1) / completion_lengths
         total_loss = sample_losses.mean()
 
         # Monitoring diagnostics
         with torch.no_grad():
-            active_bool = mask.bool()
             if active_bool.any():
                 active_ratio = ratio[active_bool]
                 clipped_mask = (active_ratio < 1.0 - self.clip_ratio) | (
@@ -155,13 +172,13 @@ class GRPOLoss(nn.Module):
                 )
                 clip_fraction = clipped_mask.float().mean().item()
                 mean_ratio = active_ratio.mean().item()
-                mean_kl = (kl_div * mask).sum().item() / mask.sum().clamp(min=1.0).item()
+                mean_kl = kl_div.sum().item() / mask.sum().clamp(min=1.0).item()
             else:
                 clip_fraction = 0.0
                 mean_ratio = 1.0
                 mean_kl = 0.0
 
-            policy_loss_scalar = -(policy_surrogate * mask).sum().item() / mask.sum().clamp(min=1.0).item()
+            policy_loss_scalar = -policy_surrogate.sum().item() / mask.sum().clamp(min=1.0).item()
 
         metrics = {
             "loss": total_loss.item(),

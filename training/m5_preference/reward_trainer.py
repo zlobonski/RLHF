@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import asdict, is_dataclass
 import os
 from pathlib import Path
 from typing import Optional, Union
@@ -199,23 +200,25 @@ class RewardTrainer:
         return history
 
     def save_checkpoint(self, checkpoint_path: Union[str, Path]) -> None:
-        """Persist model and optimizer state to disk."""
+        """Persist model and optimizer state to disk (safe tensor-only format)."""
         path = Path(checkpoint_path)
         path.parent.mkdir(parents=True, exist_ok=True)
+        cfg = getattr(self.model.backbone, "config", None)
+        cfg_dict = asdict(cfg) if is_dataclass(cfg) else None
         torch.save(
             {
                 "model_state_dict": self.model.state_dict(),
                 "optimizer_state_dict": self.optimizer.state_dict(),
-                "config": self.model.backbone.config,
+                "config": cfg_dict,
             },
             path,
         )
         logger.info(f"Saved RewardModel checkpoint to {path}")
 
     def load_checkpoint(self, checkpoint_path: Union[str, Path]) -> None:
-        """Load state dict into reward model and optimizer."""
+        """Load state dict safely into reward model and optimizer with weights_only=True."""
         path = Path(checkpoint_path)
-        checkpoint = torch.load(path, map_location=self.device, weights_only=False)
+        checkpoint = torch.load(path, map_location=self.device, weights_only=True)
         self.model.load_state_dict(checkpoint["model_state_dict"])
         if "optimizer_state_dict" in checkpoint:
             self.optimizer.load_state_dict(checkpoint["optimizer_state_dict"])

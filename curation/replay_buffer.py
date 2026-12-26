@@ -158,12 +158,21 @@ class ExperienceReplayBuffer:
         self.web_pool: List[ReplaySample] = []
         self.quarantine_pool: List[Dict[str, Any]] = []
         self._seen_hashes: set[str] = set()
+        self._anchor_hashes: set[str] = set()
+        self._web_hashes: set[str] = set()
+
+    @staticmethod
+    def _digest(text: str) -> str:
+        import hashlib
+        return hashlib.sha256(text.strip().encode("utf-8")).hexdigest()
 
     def add_anchor_sample(self, sample: ReplaySample) -> None:
         """Add an immutable golden anchor sample to the buffer."""
-        if sample.text in self._seen_hashes:
+        digest = self._digest(sample.text)
+        if digest in self._anchor_hashes:
             return
-        self._seen_hashes.add(sample.text)
+        self._anchor_hashes.add(digest)
+        self._seen_hashes.add(digest)
         sample.source = "anchor"
         self.anchor_pool.append(sample)
 
@@ -171,9 +180,11 @@ class ExperienceReplayBuffer:
         """Add golden baseline anchor documents to the buffer (backward-compatible)."""
         clean_texts = [t.strip() for t in texts if t and t.strip()]
         for i, text in enumerate(clean_texts):
-            if text in self._seen_hashes:
+            digest = self._digest(text)
+            if digest in self._anchor_hashes:
                 continue
-            self._seen_hashes.add(text)
+            self._anchor_hashes.add(digest)
+            self._seen_hashes.add(digest)
             self.anchor_pool.append(
                 ReplaySample(
                     text=text,
@@ -190,7 +201,8 @@ class ExperienceReplayBuffer:
         Returns:
             True if sample passed collapse guard and was indexed; False if quarantined or duplicate.
         """
-        if sample.text in self._seen_hashes:
+        digest = self._digest(sample.text)
+        if digest in self._web_hashes or digest in self._anchor_hashes:
             return False
 
         sample.source = "web"
@@ -207,7 +219,8 @@ class ExperienceReplayBuffer:
                     self.quarantine_pool.pop(0)
                 return False
 
-        self._seen_hashes.add(sample.text)
+        self._web_hashes.add(digest)
+        self._seen_hashes.add(digest)
         self.web_pool.append(sample)
         self._apply_capacity_eviction()
         return True
@@ -242,7 +255,13 @@ class ExperienceReplayBuffer:
         """Evict oldest web samples (FIFO) if exceeding maximum capacity."""
         if self.max_web_capacity is not None and len(self.web_pool) > self.max_web_capacity:
             evict_count = len(self.web_pool) - self.max_web_capacity
+            evicted = self.web_pool[:evict_count]
             self.web_pool = self.web_pool[evict_count:]
+            for old_sample in evicted:
+                old_digest = self._digest(old_sample.text)
+                self._web_hashes.discard(old_digest)
+                if old_digest not in self._anchor_hashes:
+                    self._seen_hashes.discard(old_digest)
             logger.debug(f"ExperienceReplayBuffer: Evicted {evict_count} oldest web samples (Current: {len(self.web_pool)})")
 
     def sample_batch(self, batch_size: int) -> List[str]:
@@ -320,9 +339,7 @@ class ExperienceReplayBuffer:
         out_path.mkdir(parents=True, exist_ok=True)
 
         if tokenizer is None:
-            anchor_sample = [s.text for s in self.anchor_pool[:20]]
-            web_sample = [s.text for s in self.web_pool[:20]]
-            all_text = " ".join(anchor_sample + web_sample)
+            all_text = " ".join([s.text for s in self.anchor_pool] + [s.text for s in self.web_pool])
             tokenizer = CharTokenizer(all_text)
 
         # 1. Deduplicate candidate document texts
@@ -360,25 +377,27 @@ class ExperienceReplayBuffer:
             token_budget: int,
             seed: int = 42,
         ) -> List[int]:
-            if not anchor_docs and not web_docs:
+            enc_anchors = [enc for d in anchor_docs if (enc := tokenizer.encode(d))]
+            enc_web = [enc for d in web_docs if (enc := tokenizer.encode(d))]
+            if not enc_anchors and not enc_web:
                 return []
             rng = random.Random(seed)
             collected_tokens: List[int] = []
-            space_token = tokenizer.encode(" ")[0]
+            space_encoded = tokenizer.encode(" ")
+            space_token = space_encoded[0] if space_encoded else None
 
             while len(collected_tokens) < token_budget:
                 draw_anchor = True
-                if web_docs and rng.random() > self.anchor_ratio:
+                if enc_web and rng.random() > self.anchor_ratio:
                     draw_anchor = False
 
-                if draw_anchor or not web_docs:
-                    doc = rng.choice(anchor_docs) if anchor_docs else rng.choice(web_docs)
+                if draw_anchor or not enc_web:
+                    encoded = rng.choice(enc_anchors) if enc_anchors else rng.choice(enc_web)
                 else:
-                    doc = rng.choice(web_docs)
+                    encoded = rng.choice(enc_web)
 
-                encoded = tokenizer.encode(doc)
-                if encoded:
-                    collected_tokens.extend(encoded)
+                collected_tokens.extend(encoded)
+                if space_token is not None:
                     collected_tokens.append(space_token)
 
             return collected_tokens
@@ -399,10 +418,13 @@ class ExperienceReplayBuffer:
         return train_bin, val_bin
 
     def clear(self) -> None:
-        """Clear all pools and quarantines."""
+        """Clear all pools, deduplication hashes, and quarantines."""
         self.anchor_pool.clear()
         self.web_pool.clear()
         self.quarantine_pool.clear()
+        self._seen_hashes.clear()
+        self._anchor_hashes.clear()
+        self._web_hashes.clear()
 
     def __len__(self) -> int:
         return len(self.anchor_pool) + len(self.web_pool)

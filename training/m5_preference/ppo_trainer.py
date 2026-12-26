@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import asdict, is_dataclass
 from pathlib import Path
 from typing import Callable, Optional, Sequence, Union
 
@@ -104,8 +105,20 @@ class PPOTrainer:
         self.actor = actor.to(self.device)
         self.critic = critic.to(self.device)
 
+        actor_ptrs = {p.data_ptr() for p in self.actor.parameters()}
+        critic_ptrs = {p.data_ptr() for p in self.critic.parameters()}
+        if actor_ptrs & critic_ptrs:
+            raise ValueError(
+                "PPOTrainer requires disjoint actor and critic parameters when using separate optimizers."
+            )
+
         self.ref_model = ref_model.to(self.device) if ref_model is not None else None
         if self.ref_model is not None:
+            ref_ptrs = {p.data_ptr() for p in self.ref_model.parameters()}
+            if actor_ptrs & ref_ptrs:
+                raise ValueError(
+                    "PPOTrainer ref_model must not alias actor parameters; pass a deep copy."
+                )
             self.ref_model.eval()
             for p in self.ref_model.parameters():
                 p.requires_grad = False
@@ -161,10 +174,10 @@ class PPOTrainer:
         prompt_lengths = prompt_lengths.to(self.device)
         B, T = input_ids.size()
 
-        # 1. Compute action mask (1 exclusively for active completion tokens)
+        # 1. Compute action mask (1 exclusively for active completion tokens; position 0 has no causal prediction)
         action_mask = torch.zeros((B, T), dtype=torch.float32, device=self.device)
         for i in range(B):
-            p_len = int(prompt_lengths[i].item())
+            p_len = max(1, int(prompt_lengths[i].item()))
             action_mask[i, p_len:] = attention_mask[i, p_len:].float()
 
         # 2. Extract policy log-probs and critic state values in deterministic eval mode
@@ -246,63 +259,76 @@ class PPOTrainer:
         """
         self.actor.train()
         self.critic.train()
+        # Disable dropout during PPO updates to match deterministic rollout log-probs/values (ρ_t == 1 at step 0)
+        dropout_modules = [
+            m for m in (*self.actor.modules(), *self.critic.modules()) if isinstance(m, nn.Dropout)
+        ]
+        prev_dropout_modes = [m.training for m in dropout_modules]
+        for m in dropout_modules:
+            m.eval()
+
         batch = rollout_batch.to(self.device)
+        try:
+            # 1. Forward current policy to get new log-probs and entropy
+            new_log_probs, entropy = compute_token_log_probs_and_entropy(
+                self.actor, batch.input_ids
+            )
 
-        # 1. Forward current policy to get new log-probs and entropy
-        new_log_probs, entropy = compute_token_log_probs_and_entropy(
-            self.actor, batch.input_ids
-        )
+            # 2. Forward current critic to get new state-values
+            new_values = self.critic(batch.input_ids, batch.attention_mask)
 
-        # 2. Forward current critic to get new state-values
-        new_values = self.critic(batch.input_ids, batch.attention_mask)
+            # 3. Compute composite PPO loss
+            total_loss, metrics = self.loss_fn(
+                policy_log_probs=new_log_probs,
+                old_log_probs=batch.old_log_probs,
+                values=new_values,
+                old_values=batch.old_values,
+                advantages=batch.advantages,
+                returns=batch.returns,
+                action_mask=batch.action_mask,
+                entropy=entropy,
+            )
 
-        # 3. Compute composite PPO loss
-        total_loss, metrics = self.loss_fn(
-            policy_log_probs=new_log_probs,
-            old_log_probs=batch.old_log_probs,
-            values=new_values,
-            old_values=batch.old_values,
-            advantages=batch.advantages,
-            returns=batch.returns,
-            action_mask=batch.action_mask,
-            entropy=entropy,
-        )
+            # 4. Optimization step: Actor & Critic backpropagation
+            self.actor_optimizer.zero_grad(set_to_none=True)
+            self.critic_optimizer.zero_grad(set_to_none=True)
 
-        # 4. Optimization step: Actor & Critic backpropagation
-        self.actor_optimizer.zero_grad(set_to_none=True)
-        self.critic_optimizer.zero_grad(set_to_none=True)
+            total_loss.backward()
 
-        total_loss.backward()
+            if self.max_grad_norm > 0.0:
+                torch.nn.utils.clip_grad_norm_(self.actor.parameters(), self.max_grad_norm)
+                torch.nn.utils.clip_grad_norm_(self.critic.parameters(), self.max_grad_norm)
 
-        if self.max_grad_norm > 0.0:
-            torch.nn.utils.clip_grad_norm_(self.actor.parameters(), self.max_grad_norm)
-            torch.nn.utils.clip_grad_norm_(self.critic.parameters(), self.max_grad_norm)
+            self.actor_optimizer.step()
+            self.critic_optimizer.step()
 
-        self.actor_optimizer.step()
-        self.critic_optimizer.step()
-
-        return metrics
+            return metrics
+        finally:
+            for m, was_train in zip(dropout_modules, prev_dropout_modes):
+                m.train(was_train)
 
     def save_checkpoint(self, checkpoint_path: Union[str, Path]) -> None:
-        """Persist Actor and Critic checkpoints to disk."""
+        """Persist Actor and Critic checkpoints to disk (safe tensor-only format)."""
         path = Path(checkpoint_path)
         path.parent.mkdir(parents=True, exist_ok=True)
+        cfg = getattr(self.actor, "config", None)
+        cfg_dict = asdict(cfg) if is_dataclass(cfg) else None
         torch.save(
             {
                 "actor_state_dict": self.actor.state_dict(),
                 "critic_state_dict": self.critic.state_dict(),
                 "actor_optimizer_state_dict": self.actor_optimizer.state_dict(),
                 "critic_optimizer_state_dict": self.critic_optimizer.state_dict(),
-                "config": getattr(self.actor, "config", None),
+                "config": cfg_dict,
             },
             path,
         )
         logger.info(f"Saved PPO Actor-Critic checkpoint to {path}")
 
     def load_checkpoint(self, checkpoint_path: Union[str, Path]) -> None:
-        """Load Actor and Critic state dicts from checkpoint."""
+        """Load Actor and Critic state dicts safely with weights_only=True."""
         path = Path(checkpoint_path)
-        checkpoint = torch.load(path, map_location=self.device, weights_only=False)
+        checkpoint = torch.load(path, map_location=self.device, weights_only=True)
         self.actor.load_state_dict(checkpoint["actor_state_dict"])
         self.critic.load_state_dict(checkpoint["critic_state_dict"])
         if "actor_optimizer_state_dict" in checkpoint:
