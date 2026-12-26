@@ -17,7 +17,9 @@ from training.m3_sft.hf_worker import HuggingFaceLoRAWorker
 
 
 class QueryRequest(BaseModel):
-    query: str = Field(..., min_length=1, description="Natural language user query")
+    query: str = Field(
+        ..., min_length=1, max_length=4096, description="Natural language user query"
+    )
     top_k: int = Field(default=3, ge=1, le=20, description="Number of evidence documents to retrieve")
     stream: bool = Field(
         default=False,
@@ -82,17 +84,24 @@ def create_app(
         jobs = LearningJobManager()
     use_ollama_backend = is_default_app
 
-    def promote_ollama_candidate(model_tag: str) -> int:
-        version = mgr.promote_candidate(candidate_model=model_tag)
-        orch.active_model = model_tag
-        orch.model_version = version
+    def _sync_orchestrator_swap(new_model: Any, new_version: int) -> None:
+        with orch._model_lock:
+            orch.active_model = new_model
+            orch.model_version = new_version
         orch.semantic_cache.clear()
-        return version
+
+    def promote_ollama_candidate(model_tag: str, expected_epoch: int | None = None) -> int:
+        return mgr.promote_candidate(
+            candidate_model=model_tag,
+            expected_epoch=expected_epoch,
+            on_swap=_sync_orchestrator_swap,
+        )
 
     def submit_training_job() -> tuple[str, bool]:
         if worker is None or jobs is None:
             raise RuntimeError("The Hugging Face training worker is not configured.")
         active_model = mgr.get_active_model()
+        submission_epoch = mgr.get_deployment_epoch()
         if isinstance(active_model, str):
             train = partial(
                 worker.train_evaluate_and_package,
@@ -104,7 +113,10 @@ def create_app(
             )
         else:
             train = worker.train_evaluate_and_package
-        return jobs.submit(train, promote_ollama_candidate)
+        return jobs.submit(
+            train,
+            partial(promote_ollama_candidate, expected_epoch=submission_epoch),
+        )
 
     def generate_with_ollama(query: str, evidence: list, model: str) -> str:
         context = "\n\n".join(
@@ -136,7 +148,9 @@ def create_app(
             timeout=settings.OLLAMA_TIMEOUT_SECONDS,
         )
         response.raise_for_status()
-        answer = response.json().get("message", {}).get("content", "")
+        payload = response.json()
+        message = payload.get("message") if isinstance(payload, dict) else None
+        answer = (message or {}).get("content", "") if isinstance(message, dict) else ""
         answer = re.sub(
             r"[ \t]+Source:\s*https?://\S+",
             "",
@@ -159,13 +173,19 @@ def create_app(
     async def get_system_status():
         orch_status = orch.get_status()
         serving_stats = mgr.get_stats()
+        active_model = mgr.get_active_model()
+        safe_active_model = (
+            active_model
+            if isinstance(active_model, (str, int, float, bool)) or active_model is None
+            else type(active_model).__name__
+        )
         return {
             "orchestrator": orch_status,
             "serving_manager": serving_stats,
-            "model_version": mgr.model_version,
+            "model_version": serving_stats["model_version"],
             "knowledge": knowledge.replay_buffer.get_stats() if knowledge is not None else None,
             "learning_job_id": jobs.active_job_id() if jobs is not None else None,
-            "active_model": mgr.get_active_model(),
+            "active_model": safe_active_model,
         }
 
     @app.post("/query", response_model=QueryResponse)
@@ -189,27 +209,29 @@ def create_app(
                     and jobs is not None
                     and jobs.active_job_id() is None
                 )
-            with mgr.read_context() as active_model:
-                model_version = mgr.model_version
-                result = await run_in_threadpool(
-                    orch.process_query,
-                    query=req.query,
-                    top_k=req.top_k,
-                    active_model=active_model,
-                    generator_fn=(
-                        generate_with_ollama
-                        if (
-                            isinstance(active_model, str)
-                            and (
-                                use_ollama_backend
-                                or active_model
-                                in {settings.DEFAULT_MODEL, settings.FALLBACK_MODEL}
-                                or active_model.startswith("rlhf-candidate-")
+            def _run_query_with_reader_lock() -> tuple[dict[str, Any], int]:
+                with mgr.read_snapshot() as (active_model, model_version):
+                    query_result = orch.process_query(
+                        query=req.query,
+                        top_k=req.top_k,
+                        active_model=active_model,
+                        generator_fn=(
+                            generate_with_ollama
+                            if (
+                                isinstance(active_model, str)
+                                and (
+                                    use_ollama_backend
+                                    or active_model
+                                    in {settings.DEFAULT_MODEL, settings.FALLBACK_MODEL}
+                                    or active_model.startswith("rlhf-candidate-")
+                                )
                             )
-                        )
-                        else None
-                    ),
-                )
+                            else None
+                        ),
+                    )
+                    return query_result, model_version
+
+            result, model_version = await run_in_threadpool(_run_query_with_reader_lock)
             if should_train:
                 learning_job_id, _ = submit_training_job()
             result["model_version"] = model_version
@@ -257,12 +279,13 @@ def create_app(
                 force=req.force,
             )
             if report.get("status") == "PROMOTED":
-                mgr.promote_candidate(
+                await run_in_threadpool(
+                    mgr.promote_candidate,
                     candidate_model=orch.active_model,
                     new_version=orch.model_version,
                 )
             elif report.get("status") == "ROLLED_BACK":
-                mgr.rollback_to_anchor()
+                await run_in_threadpool(mgr.rollback_to_anchor)
             return report
         except Exception as e:
             raise HTTPException(status_code=500, detail=str(e)) from e
@@ -285,10 +308,12 @@ def create_app(
                 detail="No trained candidate model is available to promote.",
             )
         try:
-            new_v = mgr.promote_candidate(candidate_model=cand, new_version=req.version)
-            orch.active_model = cand
-            orch.model_version = new_v
-            orch.semantic_cache.clear()
+            new_v = await run_in_threadpool(
+                mgr.promote_candidate,
+                candidate_model=cand,
+                new_version=req.version,
+                on_swap=_sync_orchestrator_swap,
+            )
             return {
                 "status": "PROMOTED",
                 "new_version": new_v,
@@ -300,10 +325,10 @@ def create_app(
     @app.post("/models/rollback")
     async def rollback_model():
         try:
-            new_v = mgr.rollback_to_anchor()
-            orch.active_model = mgr.anchor_model
-            orch.model_version = new_v
-            orch.semantic_cache.clear()
+            new_v = await run_in_threadpool(
+                mgr.rollback_to_anchor,
+                on_swap=_sync_orchestrator_swap,
+            )
             return {
                 "status": "ROLLED_BACK",
                 "model_version": new_v,

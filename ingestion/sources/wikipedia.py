@@ -101,7 +101,7 @@ class WikipediaSource(BaseIngestionSource):
 
     async def _fetch_summary(self, client: httpx.AsyncClient, title: str) -> Optional[ScrapedDocumentSchema]:
         """Fetch clean JSON summary from Wikipedia REST API."""
-        encoded_title = quote(title.replace(" ", "_"))
+        encoded_title = quote(title.replace(" ", "_"), safe="")
         url = f"{WIKI_REST_BASE}/{encoded_title}"
 
         try:

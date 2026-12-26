@@ -1,8 +1,7 @@
 from contextlib import contextmanager
 from collections import defaultdict
 import threading
-import time
-from typing import Any, Dict, Generator, Optional
+from typing import Any, Callable, Dict, Generator, Optional
 
 
 class ModelServingManager:
@@ -25,6 +24,8 @@ class ModelServingManager:
         self.anchor_model = anchor_model or active_model
         self.candidate_model: Optional[Any] = None
         self.model_version = int(model_version)
+        self._highest_version = max(self.model_version, 0)
+        self._deployment_epoch = 0
 
         self._lock = threading.Lock()
         self._readers_ok = threading.Condition(self._lock)
@@ -61,15 +62,46 @@ class ModelServingManager:
                 if self._active_readers == 0:
                     self._writers_ok.notify_all()
 
+    @contextmanager
+    def read_snapshot(self) -> Generator[tuple[Any, int], None, None]:
+        """Atomically yield (active_model, model_version) under a shared reader lock."""
+        tid = threading.get_ident()
+        with self._lock:
+            if self._reader_threads[tid] == 0:
+                while self._writing or self._waiting_writers > 0:
+                    self._readers_ok.wait()
+            self._active_readers += 1
+            self._reader_threads[tid] += 1
+            model_ref = self.active_model
+            version_ref = self.model_version
+
+        try:
+            yield model_ref, version_ref
+        finally:
+            with self._lock:
+                self._active_readers -= 1
+                self._reader_threads[tid] -= 1
+                if self._reader_threads[tid] == 0:
+                    del self._reader_threads[tid]
+                if self._active_readers == 0:
+                    self._writers_ok.notify_all()
+
     def get_active_model(self) -> Any:
         """Return the current active model reference."""
         with self._lock:
             return self.active_model
 
+    def get_deployment_epoch(self) -> int:
+        """Return monotonic deployment generation counter incremented on swaps/rollbacks."""
+        with self._lock:
+            return self._deployment_epoch
+
     def promote_candidate(
         self,
         candidate_model: Any,
         new_version: Optional[int] = None,
+        expected_epoch: Optional[int] = None,
+        on_swap: Optional[Callable[[Any, int], None]] = None,
     ) -> int:
         """Atomically hot-swap active model with candidate model under exclusive write lock.
 
@@ -77,42 +109,61 @@ class ModelServingManager:
         """
         with self._lock:
             self._waiting_writers += 1
-            while self._writing or self._active_readers > 0:
-                self._writers_ok.wait()
-            self._waiting_writers -= 1
+            try:
+                while self._writing or self._active_readers > 0:
+                    self._writers_ok.wait()
+            finally:
+                self._waiting_writers -= 1
+            if expected_epoch is not None and self._deployment_epoch != expected_epoch:
+                self._readers_ok.notify_all()
+                self._writers_ok.notify_all()
+                raise RuntimeError(
+                    "Stale candidate promotion rejected because the active deployment changed "
+                    "(e.g., due to an intervening promotion or rollback)."
+                )
             self._writing = True
 
-        try:
-            self.candidate_model = candidate_model
-            self.active_model = candidate_model
-            if new_version is not None:
-                self.model_version = int(new_version)
-            else:
-                self.model_version += 1
-            self.total_promotions += 1
-            return self.model_version
-        finally:
-            with self._lock:
+            try:
+                self.candidate_model = candidate_model
+                self.active_model = candidate_model
+                if new_version is not None:
+                    self.model_version = int(new_version)
+                else:
+                    self.model_version = self._highest_version + 1
+                self._highest_version = max(self._highest_version, self.model_version)
+                self._deployment_epoch += 1
+                self.total_promotions += 1
+                if on_swap is not None:
+                    on_swap(candidate_model, self.model_version)
+                return self.model_version
+            finally:
                 self._writing = False
                 self._readers_ok.notify_all()
                 self._writers_ok.notify_all()
 
-    def rollback_to_anchor(self) -> int:
+    def rollback_to_anchor(
+        self,
+        on_swap: Optional[Callable[[Any, int], None]] = None,
+    ) -> int:
         """Atomically revert active serving model to golden baseline anchor under exclusive write lock."""
         with self._lock:
             self._waiting_writers += 1
-            while self._writing or self._active_readers > 0:
-                self._writers_ok.wait()
-            self._waiting_writers -= 1
+            try:
+                while self._writing or self._active_readers > 0:
+                    self._writers_ok.wait()
+            finally:
+                self._waiting_writers -= 1
             self._writing = True
 
-        try:
-            self.active_model = self.anchor_model
-            self.model_version = 0
-            self.total_rollbacks += 1
-            return self.model_version
-        finally:
-            with self._lock:
+            try:
+                self.active_model = self.anchor_model
+                self.model_version = 0
+                self._deployment_epoch += 1
+                self.total_rollbacks += 1
+                if on_swap is not None:
+                    on_swap(self.anchor_model, 0)
+                return self.model_version
+            finally:
                 self._writing = False
                 self._readers_ok.notify_all()
                 self._writers_ok.notify_all()
@@ -122,6 +173,7 @@ class ModelServingManager:
         with self._lock:
             return {
                 "model_version": self.model_version,
+                "deployment_epoch": self._deployment_epoch,
                 "is_anchor": (self.active_model is self.anchor_model),
                 "active_readers": self._active_readers,
                 "waiting_writers": self._waiting_writers,

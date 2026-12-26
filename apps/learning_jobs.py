@@ -10,12 +10,23 @@ from uuid import uuid4
 class LearningJobManager:
     """Run one training job at a time and expose durable-for-process status snapshots."""
 
-    def __init__(self):
+    def __init__(self, max_history: int = 500):
         self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="rlhf-training")
         self._lock = threading.Lock()
         self._jobs: dict[str, dict[str, Any]] = {}
+        self._max_history = max(1, int(max_history))
         self._active_job_id: str | None = None
         self._future: Future | None = None
+
+    def _prune_history_locked(self) -> None:
+        while len(self._jobs) > self._max_history:
+            oldest_key = next(
+                (k for k in self._jobs if k != self._active_job_id),
+                None,
+            )
+            if oldest_key is None:
+                break
+            del self._jobs[oldest_key]
 
     def submit(
         self,
@@ -28,7 +39,17 @@ class LearningJobManager:
             job_id = uuid4().hex
             self._active_job_id = job_id
             self._jobs[job_id] = {"job_id": job_id, "status": "QUEUED"}
-            self._future = self._executor.submit(self._run, job_id, worker, on_approved)
+            self._prune_history_locked()
+            try:
+                self._future = self._executor.submit(self._run, job_id, worker, on_approved)
+            except BaseException as exc:
+                self._active_job_id = None
+                self._jobs[job_id] = {
+                    "job_id": job_id,
+                    "status": "FAILED",
+                    "error": str(exc),
+                }
+                raise
             return job_id, True
 
     def _run(
@@ -57,13 +78,15 @@ class LearningJobManager:
                     "status": status,
                     "result": result,
                 }
-        except Exception as exc:
+        except BaseException as exc:
             with self._lock:
                 self._jobs[job_id] = {
                     "job_id": job_id,
                     "status": "FAILED",
                     "error": str(exc),
                 }
+            if not isinstance(exc, Exception):
+                raise
         finally:
             with self._lock:
                 if self._active_job_id == job_id:

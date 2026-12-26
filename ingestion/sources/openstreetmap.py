@@ -1,6 +1,8 @@
 """OpenStreetMap geospatial and map knowledge ingestion engine."""
 
 import json
+import math
+import re
 from typing import Optional
 import httpx
 from loguru import logger
@@ -118,8 +120,10 @@ class OpenStreetMapSource(BaseIngestionSource):
 
     async def _fetch_overpass_pois(self, client: httpx.AsyncClient, lat: float, lon: float, delta: float = 0.008) -> list[str]:
         """Fetch surrounding POIs (amenities, tourism, transport) via Overpass QL."""
-        s, n = lat - delta, lat + delta
-        w, e = lon - delta, lon + delta
+        if not (math.isfinite(lat) and math.isfinite(lon) and -90.0 <= lat <= 90.0 and -180.0 <= lon <= 180.0):
+            return []
+        s, n = max(-90.0, lat - delta), min(90.0, lat + delta)
+        w, e = max(-180.0, lon - delta), min(180.0, lon + delta)
         ql = f"""[out:json][timeout:8];
 (
   node["amenity"]({s},{w},{n},{e});
@@ -146,9 +150,14 @@ out body 20;"""
     async def _fetch_overpass(
         self, client: httpx.AsyncClient, query_tag: str, max_results: int = 5
     ) -> list[ScrapedDocumentSchema]:
-        """Directly query Overpass API by tag or amenity and return document schemas."""
+        """Directly query Overpass API by validated tag or amenity and return document schemas."""
+        tag_clean = str(query_tag).strip()
+        if not tag_clean or len(tag_clean) > 128 or not re.fullmatch(r'[A-Za-z0-9_:=."-]+', tag_clean):
+            raise ValueError(f"Invalid Overpass query_tag: {query_tag!r}")
+        if not isinstance(max_results, int) or isinstance(max_results, bool) or not (1 <= max_results <= 100):
+            raise ValueError(f"max_results must be an integer in [1, 100], got {max_results!r}")
         ql = f"""[out:json][timeout:10];
-node[{query_tag}];
+node[{tag_clean}];
 out body {max_results};"""
         docs = []
         try:

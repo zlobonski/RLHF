@@ -31,20 +31,20 @@ class QueryIntent(str, Enum):
     GENERAL_WEB = "general_web"
 
 
-# Intent heuristic keyword and regex patterns
+# Intent heuristic keyword and regex patterns (priority: Academic -> Geospatial -> Technical -> Encyclopedic)
 INTENT_PATTERNS: dict[QueryIntent, list[str]] = {
-    QueryIntent.MAP_GEOSPATIAL: [
-        r"\b(coordinates|latitude|longitude|lat\s*lon|map\s+of|osm|overpass|nominatim)\b",
-        r"\b(location\s+of|where\s+is|address\s+of|near|border\s+between|distance\s+between)\b",
-        r"\b(boundaries|poi|points\s+of\s+interest|topological|subway\s+route|highway)\b",
-        r"\b(capital\s+of|city\s+of|monument\s+in|mount\s+|river\s+)\b",
-    ],
     QueryIntent.ACADEMIC_RESEARCH: [
         r"\b(arxiv|paper|theorem|proof|lemma|corollary|mathematical\s+derivation)\b",
         r"\b(direct\s+preference\s+optimization|group\s+relative\s+policy\s+optimization)\b",
         r"\b(transformer\s+architecture|attention\s+mechanism|backpropagation|gradient\s+descent)\b",
         r"\b(loss\s+function|convergence\s+rate|empirical\s+evaluation|ablation\s+study)\b",
         r"\b(pre-training|post-training|dpo|grpo|rlhf|kv-cache|flashattention)\b",
+    ],
+    QueryIntent.MAP_GEOSPATIAL: [
+        r"\b(coordinates|latitude|longitude|lat\s*lon|map\s+of|osm|overpass|nominatim)\b",
+        r"\b(location\s+of|where\s+is|address\s+of|near|border\s+between|distance\s+between)\b",
+        r"\b(boundaries|poi|points\s+of\s+interest|topological|subway\s+route|highway)\b",
+        r"\b(capital\s+of|city\s+of|monument\s+in|mount\s+|river\s+)\b",
     ],
     QueryIntent.TECHNICAL_DOCS: [
         r"\b(pytorch|python|cuda|torchrun|distributed|huggingface|transformers\s+lib)\b",
@@ -116,7 +116,7 @@ class IngestionRouter:
                 primary_source.fetch(query, max_results=max_results),
                 timeout=self.timeout,
             )
-        except TimeoutError:
+        except (TimeoutError, asyncio.TimeoutError):
             logger.warning(f"Primary source {primary_source.name} timed out for query '{query}'")
         except Exception as e:
             logger.warning(f"Primary source {primary_source.name} failed for query '{query}': {e}")
@@ -141,7 +141,10 @@ class IngestionRouter:
             if not doc.sha256_hash:
                 doc.compute_hash()
 
-            clean_url = canonicalize_url(doc.url) or doc.url
+            clean_url = canonicalize_url(doc.url)
+            if not clean_url:
+                logger.warning(f"Rejecting document with invalid/disallowed URL: '{doc.url}'")
+                continue
 
             # Filter out already seen hashes or URLs to save training compute
             if self.provenance.is_seen_hash(doc.sha256_hash) or (clean_url and self.provenance.is_seen_url(clean_url)):

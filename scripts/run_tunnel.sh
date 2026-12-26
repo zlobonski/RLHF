@@ -2,9 +2,13 @@
 # ==============================================================================
 # Cloudflare Tunnel Runner: Exposes FastAPI backend (Port 8000)
 # ==============================================================================
-set -e
+set -euo pipefail
 
 PORT=${1:-8000}
+if ! [[ "$PORT" =~ ^[0-9]+$ ]] || [ "$PORT" -lt 1 ] || [ "$PORT" -gt 65535 ]; then
+    echo "❌ Invalid port '$PORT': must be an integer between 1 and 65535." >&2
+    exit 1
+fi
 
 if ! command -v cloudflared &> /dev/null; then
     echo "❌ cloudflared is not installed."

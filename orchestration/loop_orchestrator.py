@@ -70,6 +70,7 @@ class ContinualLearningOrchestrator:
         self.latest_gating_decision: Optional[str] = None
 
         self._model_lock = threading.Lock()
+        self._training_lock = threading.Lock()
 
     @staticmethod
     def _extractive_fallback(query: str, evidence: list[SearchResult]) -> str:
@@ -170,11 +171,9 @@ class ContinualLearningOrchestrator:
         evidence = self.retriever.retrieve(clean_query, top_k=top_k)
 
         # Step 3: Inference generation
-        if active_model is _USE_ORCHESTRATOR_MODEL:
-            with self._model_lock:
-                current_model = self.active_model
-        else:
-            current_model = active_model
+        with self._model_lock:
+            start_model_version = self.model_version
+            current_model = self.active_model if active_model is _USE_ORCHESTRATOR_MODEL else active_model
 
         if generator_fn is not None and not evidence:
             response = "I couldn't find source evidence to answer this query."
@@ -231,16 +230,20 @@ class ContinualLearningOrchestrator:
                 )
                 response = self._extractive_fallback(clean_query, evidence)
 
-        # Step 4: Populate L1 Semantic Cache
+        # Step 4: Populate L1 Semantic Cache (skip empty-evidence failures and stale post-swap writes)
         evidence_dicts = [
             {"doc_id": e.doc_id, "text": e.text, "url": e.url, "score": e.score}
             for e in evidence
         ]
-        self.semantic_cache.put(
-            query=clean_query,
-            response=response,
-            metadata={"evidence": evidence_dicts},
-        )
+        should_cache = bool(evidence) or generator_fn is None
+        with self._model_lock:
+            version_unchanged = self.model_version == start_model_version
+        if should_cache and version_unchanged:
+            self.semantic_cache.put(
+                query=clean_query,
+                response=response,
+                metadata={"evidence": evidence_dicts},
+            )
 
         # Step 5: Non-blocking asynchronous event emission for request coalescing
         self.coalescer.add_query(clean_query)
@@ -326,6 +329,21 @@ class ContinualLearningOrchestrator:
         train_fn: Optional[Callable[[Any, List[str]], Any]] = None,
     ) -> Dict[str, Any]:
         """Execute complete out-of-band Continual Training -> Statistical Gating -> Atomic Hot-Swap."""
+        with self._training_lock:
+            return self._execute_continual_learning_cycle_locked(
+                force=force,
+                candidate_generate_fn=candidate_generate_fn,
+                baseline_generate_fn=baseline_generate_fn,
+                train_fn=train_fn,
+            )
+
+    def _execute_continual_learning_cycle_locked(
+        self,
+        force: bool = False,
+        candidate_generate_fn: Optional[Callable[[str], str]] = None,
+        baseline_generate_fn: Optional[Callable[[str], str]] = None,
+        train_fn: Optional[Callable[[Any, List[str]], Any]] = None,
+    ) -> Dict[str, Any]:
         self.ingest_coalesced_knowledge(force_drain=True)
 
         should_train, reason = self.should_trigger_continual_training(force=force)
@@ -384,6 +402,7 @@ class ContinualLearningOrchestrator:
                 cand_fn = lambda p: str(self.candidate_model.generate(p))
             else:
                 logger.warning("ContinualLearningOrchestrator: Candidate model cannot generate text. Failing closed.")
+                self.candidate_model = None
                 return {
                     "status": "REJECTED",
                     "reason": "CANDIDATE_MODEL_CANNOT_GENERATE",
@@ -439,13 +458,17 @@ class ContinualLearningOrchestrator:
             status = "PROMOTED"
 
         elif decision in (GateDecision.TRIGGER_ROLLBACK.value, GateDecision.BLOCK_RELEASE.value):
-            # Candidate failed pre-deployment gating; reject candidate and retain active model untouched
+            # Candidate failed pre-deployment gating; clear rejected candidate so /models/promote cannot promote it
+            with self._model_lock:
+                self.candidate_model = None
             logger.info(
                 f"ContinualLearningOrchestrator: {decision} -> Candidate rejected; retaining current active model V{self.model_version}."
             )
             status = "REJECTED"
         else:
-            # ALERT_DRIFT or unknown: retain current active model
+            # ALERT_DRIFT or unknown: clear candidate and retain current active model
+            with self._model_lock:
+                self.candidate_model = None
             logger.info(f"ContinualLearningOrchestrator: {decision} -> Holding candidate; retaining current active model.")
             status = "REJECTED"
 
@@ -456,7 +479,10 @@ class ContinualLearningOrchestrator:
             "model_version": self.model_version,
             "win_rate": eval_report.get("win_rate", 0.0),
             "format_compliance_rate": eval_report.get("format_compliance_rate", 0.0),
-            "verifiable_accuracy_rate": eval_report.get("verifiable_accuracy_rate", 0.0),
+            "verifiable_accuracy_rate": eval_report.get(
+                "verifiable_accuracy_rate",
+                eval_report.get("reasoning_accuracy_rate", 0.0),
+            ),
             "cycles_completed": self.training_cycles_completed,
         }
 

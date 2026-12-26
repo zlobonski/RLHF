@@ -21,7 +21,7 @@ try:
         FALLBACK_MODEL: str = "smollm2:360m"
         OLLAMA_TIMEOUT_SECONDS: float = 60.0
 
-        APP_HOST: str = "0.0.0.0"
+        APP_HOST: str = "127.0.0.1"
         APP_PORT: int = 8000
         CLOUDFLARE_TUNNEL_PORT: int = 8000
 
@@ -55,7 +55,7 @@ except ImportError:
         FALLBACK_MODEL: str = os.getenv("FALLBACK_MODEL", "smollm2:360m")
         OLLAMA_TIMEOUT_SECONDS: float = float(os.getenv("OLLAMA_TIMEOUT_SECONDS", "60.0"))
 
-        APP_HOST: str = os.getenv("APP_HOST", "0.0.0.0")
+        APP_HOST: str = os.getenv("APP_HOST", "127.0.0.1")
         APP_PORT: int = int(os.getenv("APP_PORT", "8000"))
         CLOUDFLARE_TUNNEL_PORT: int = int(os.getenv("CLOUDFLARE_TUNNEL_PORT", "8000"))
 

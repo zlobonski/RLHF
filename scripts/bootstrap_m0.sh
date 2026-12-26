@@ -3,7 +3,7 @@
 # Milestone 0 Bootstrap: Environment & Sidecar Service Initializer
 # Designed for Linux (Codespaces, Cloud Shell) and macOS
 # ==============================================================================
-set -e
+set -euo pipefail
 
 echo "🚀 [M0 Bootstrap] Starting environment initialization..."
 
